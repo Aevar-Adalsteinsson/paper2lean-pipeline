@@ -1760,7 +1760,10 @@ Unrelated lemma in next section.
                     return 0, "", ""
                 return 0, "", ""
 
-            with mock.patch("paper2lean.verifier._run_subprocess", side_effect=_evil_build_subprocess):
+            with (
+                mock.patch("paper2lean.verifier._run_subprocess", side_effect=_evil_build_subprocess),
+                mock.patch("paper2lean.verifier._lake_cmd", side_effect=lambda _c, *a, **kw: ["lake", *a]),
+            ):
                 rep = verify_lean_project(ws, cfg, expected_digests=None)
                 self.assertFalse(rep.accepted)
                 self.assertTrue(any("POST_BUILD_TOCTOU" in e for e in rep.errors), f"Errors: {rep.errors}")
@@ -3594,9 +3597,15 @@ class GoldenLibraryTests(unittest.TestCase):
                 )
             self.assertEqual(found_k, k_bin)
 
-            with mock.patch(
-                "paper2lean.verifier._run_subprocess",
-                return_value=(0, str(Path(tmp) / "toolchain") + "\n", ""),
+            with (
+                mock.patch(
+                    "paper2lean.verifier._resolve_binary_on_explicit_path",
+                    return_value=tc_bin / ("elan.exe" if os.name == "nt" else "elan"),
+                ),
+                mock.patch(
+                    "paper2lean.verifier._run_subprocess",
+                    return_value=(0, str(Path(tmp) / "toolchain") + "\n", ""),
+                ),
             ):
                 resolved_tc = _resolve_toolchain_bin_dir(PipelineConfig(), ws_k)
             self.assertEqual(resolved_tc, tc_bin.resolve())
