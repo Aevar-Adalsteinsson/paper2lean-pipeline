@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paper2lean"
+version = "0.1.0"
+description = "Single-machine dual-mode pipeline for formalizing mathematical papers into verified Lean 4 code"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+mcp = ["lean-explore"]
+
+[project.scripts]
+paper2lean = "paper2lean.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["paper2lean*"]

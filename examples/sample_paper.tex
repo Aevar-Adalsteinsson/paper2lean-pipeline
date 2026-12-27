@@ -1,0 +1,33 @@
+\documentclass{article}
+\title{Monotone Affine Steps on Bounded Counters}
+\begin{document}
+\maketitle
+
+\begin{assumption}[Standing Domain]\label{assump:domain}
+Throughout this paper, all counter states $x, y$ and biases $b$ range over integers $\mathbb{Z}$.
+\end{assumption}
+
+\begin{definition}[Affine Step]\label{def:affine_step}
+For integers $b, x \in \mathbb{Z}$, the doubling affine step operator is defined by
+$\operatorname{affineStep}(b, x) = 2 \cdot x + b$.
+\end{definition}
+
+\begin{lemma}[Step Monotonicity]\label{lem:step_mono}
+\uses{def:affine_step, assump:domain}
+Assume $x \le y$. Then $\operatorname{affineStep}(b, x) \le \operatorname{affineStep}(b, y)$.
+\end{lemma}
+\begin{proof}
+Doubling and adding $b$ preserves order on $\mathbb{Z}$.
+\end{proof}
+
+\begin{theorem}[Two-Step Lower Bound]\label{thm:two_step_bound}
+\uses{def:affine_step, lem:step_mono}
+\cite{bg:int_add_nonneg}
+If $b \ge 0$ and $x \ge 0$, then
+$\operatorname{affineStep}(b, \operatorname{affineStep}(b, x)) \ge x$.
+\end{theorem}
+\begin{proof}
+By \ref{lem:step_mono} and non-negativity of $b$, applying $\operatorname{affineStep}$ twice yields a value at least $x$.
+\end{proof}
+
+\end{document}

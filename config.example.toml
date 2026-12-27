@@ -1,0 +1,58 @@
+# Single-machine Paper-to-Lean-4 Pipeline Configuration
+
+[pipeline]
+# "interactive" (author-in-the-loop checkpoints) or "autonomous" (batch + AUDIT_REPORT.md)
+mode = "interactive"
+lean_toolchain = "leanprover/lean4:v4.37.0-rc1"
+use_mathlib = false
+# Keep mathlib_rev strictly aligned with lean_toolchain when use_mathlib = true
+mathlib_rev = "v4.37.0-rc1"
+# Optional targeted Mathlib imports (empty = monolithic `import Mathlib`; targeted imports are 10-30x faster)
+mathlib_imports = []
+max_repair_turns = 5
+# Automatically formalize missing Lean specs when a neural/CLI backend is configured
+autoformalize = true
+# Stage 3.5: Simplify verbose specs/declarations before freezing Specs/
+enable_spec_refactor = true
+
+[retrieval]
+# Primary library is Mathlib4 (or Core Lean when use_mathlib = false).
+# When a cited prerequisite is absent, search these 1-2 secondary Lean 4 libraries
+# before scheduling a from-scratch PREREQUISITE node in the DAG (0 megatheorem axioms).
+secondary_libraries = ["atlas", "paperlib"]
+# Enable live LeanExplore CLI lookup if `lean-explore` is installed locally
+enable_lean_explore = true
+# Optional local checkouts or JSON indices (supports "alias=path" or plain paths)
+local_library_paths = []
+
+[prover]
+# Tier 0: Fast symbolic / native Lean 4 tactic probes (0 LLM cost)
+tier0_tactics = ["grind", "omega", "simp", "decide", "rfl"]
+tier0_timeout_seconds = 15
+
+# Tier 2: Frontier coding agent over lean-lsp-mcp
+# Supported backends: "symbolic_only", "cli_agent", "openai_compat"
+backend = "symbolic_only"
+# Prompts are delivered via stdin (or use `{prompt_file}` placeholder for file path):
+# cli_command = ["claude", "-p", "--output-format", "text"]
+cli_command = []
+# Example for OpenAI-compatible HTTP endpoint (reads API key from api_key_env):
+api_base_url = ""
+api_model = ""
+api_key_env = "LLM_API_KEY"
+max_tokens_per_node = 16000
+# Stage 5.5: Deterministic proof minimization (0 LLM cost) & optional monotonic LLM proof-golfing
+enable_proof_minimization = true
+enable_llm_proof_golf = true
+proof_golf_min_lines = 8
+
+[verification]
+permitted_axioms = ["propext", "Quot.sound", "Classical.choice"]
+# Optional extra allowed Lean import prefixes for Proofs/ (e.g. ["Atlas", "PaperLib"])
+allowed_import_prefixes = []
+# Mandatory OS RCE boundary for untrusted Lean workspaces (Linux `bwrap` or container/VM).
+# Static auditing enforces anti-reward-hacking & allowlists; enable require_sandbox = true for untrusted code.
+require_sandbox = false
+paranoid_kernels = false
+require_non_vacuity_witnesses = true
+junk_value_strict = true

@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Lean 4 / Lake build outputs & materialized workspaces (including Mathlib ~8 GB cache)
+build/
+.lake/
+*.olean
+*.ilean
+*.trace
+*.hash
+.specs_manifest.json
+pipeline_state.json
+
+# Local configs & secrets
+config.toml
+.env
+.env.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

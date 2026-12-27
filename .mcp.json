@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "lean-lsp": {
+      "command": "uvx",
+      "args": ["lean-lsp-mcp"]
+    },
+    "lean-explore": {
+      "command": "uvx",
+      "args": ["lean-explore", "mcp", "serve"]
+    }
+  }
+}
