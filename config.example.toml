@@ -14,6 +14,8 @@ max_repair_turns = 5
 autoformalize = true
 # Stage 3.5: Simplify verbose specs/declarations before freezing Specs/
 enable_spec_refactor = true
+# Stage 7: Export Golden Library bundle (formalization.yaml, pinnacles/*.csv, audit/*.csv, english/, docs/)
+export_golden_library_bundle = true
 
 [retrieval]
 # Primary library is Mathlib4 (or Core Lean when use_mathlib = false).
@@ -56,3 +58,7 @@ require_sandbox = false
 paranoid_kernels = false
 require_non_vacuity_witnesses = true
 junk_value_strict = true
+# Optional independent external Lean 4 kernels for multi-kernel cross-checking (e.g. [["lean4lean", "Proofs.Solution"]])
+extra_kernels = []
+# Minimum faithfulness score (0.0..1.0) required to grant `proof_credited = true` in pinnacles/results.csv
+faithfulness_threshold = 0.0

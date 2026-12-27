@@ -24,10 +24,22 @@ A lightweight, single-machine, zero-runtime-dependency Python 3.11+ pipeline for
 6. **Stage 6 — Hardened Lean 4 Kernel Verification (`paper2lean/verifier.py`):**
    - Single-pass stateful Lean 4 lexer (`paper2lean/lean_syntax.py`) + strict positive allowlists for `Proofs/` imports, attributes, `set_option` directives, `Specs/` notation atoms, `lakefile.toml`, and official `leanprover/lean4` toolchains.
    - Two-phase clean rebuild pinning `Specs` `.olean`s, symlink/NTFS-junction protection, optional Linux `bwrap` sandboxing (`require_sandbox = true`), `lake comparator` + `lake check`, and native fallback via `leanchecker` + sequential `(loadExts := false)` transitive `Lean.importModules` kernel comparator.
-7. **Stage 7 — Synchronized Reports & Companion LaTeX (`paper2lean/exporter.py`):**
+7. **Stage 7 — Synchronized Reports, Companion LaTeX, & Golden Library Bundle (`paper2lean/exporter.py`):**
    - `blueprint.md` — Mermaid dependency DAG and per-node status/LOC index.
    - `AUDIT_REPORT.md` — assumptions, library hits, semantic findings, verification verdict, and proof minimization metrics.
    - `proof_companion.tex` — short, precise, standalone `pdflatex`-safe companion LaTeX document translating the verified Lean proof steps and dependency chain into a readable mathematical walkthrough.
+   - **Golden Library & Palomar Bundle** (following [STANDARD.md](STANDARD.md), `formal-math-library/quantum-topology`, and Terence Tao's Palomar registry): `formalization.yaml`, `pinnacles/results.csv`, `pinnacles/axioms.csv`, `pinnacles/openly-stated-differences.csv`, `audit/known-faults.csv`, `audit/ballooning-scan.csv`, `audit/bridge-work-orders.csv`, `audit/decision_cards.json`, `english/readbacks.md`, and `docs/conventions.md`.
+
+## Golden Library Toolkit & Governance (`STANDARD.md`, `toolkit/`)
+
+Adopting the methodology from *"Tools for Building a Golden Library for All of Mathematics"* (Jordan & Anthropic, 2026) and its further readings (Buzzard, Hales, Tao, Avigad et al.):
+
+- **Role Briefs (`toolkit/`):** [cataloger.md](toolkit/cataloger.md), [author.md](toolkit/author.md), [referee.md](toolkit/referee.md), [auditor.md](toolkit/auditor.md), [tribunal.md](toolkit/tribunal.md), and [cleanup.md](toolkit/cleanup.md).
+- **Cataloger & Anti-Drift Faithfulness Scoring (`paper2lean/catalog.py`):** Clause decomposition, convention logging, degenerate-example detection (`Unit`/`Empty`/`True`), `0%–100%` faithfulness scores capped by `min` over upstream dependencies, post-audit spec digest tracking, and separate `proof_credited` gating.
+- **Referee, Planted-Error Calibration, Blind Tribunal, & Decision Cards (`paper2lean/referee.py`):** Held-back test evaluation, planted-error mutation testing ("laser calibration") returning strict one-word `PASS`/`FAIL` verdicts to the Author, two-track Tribunal (automatic compiled refutation or blind 3-judge 2-of-3 semantic panel), and 4-option (+ `"Don't know / don't care"`) Decision Cards.
+- **Cleanup Agents (`paper2lean/cleanup.py`):** **Balloonist** (`scan_ballooning`) catches oversized proofs and uncataloged inline definitions/lemmas; **Bridger** (`scan_overlapping_definitions`) flags overlapping notions and opens `comparison_owed` bridge-equivalence work orders.
+- **Multi-Kernel Verification (`verification.extra_kernels`):** Cross-check compiled proofs with independent Lean 4 kernels (e.g., `lean4lean`, `nanoda_bin`, `leanchecker-paranoid`) alongside the primary Lean 4 kernel.
+- **Conjecture Discipline:** Open conjectures (`is_conjecture = true`) are stated faithfully in `Specs/Challenge.lean` and skipped by the Prover so compute is not wasted attempting unproved conjectures.
 
 ## Quick Start
 

@@ -1520,6 +1520,12 @@ def prove_dag(
         node = dag.nodes[nid]
         if node.kind in {NodeKind.ASSUMPTION, NodeKind.DEFINITION}:
             continue
+        if node.is_conjecture:
+            outcomes[nid] = "SKIPPED (open conjecture — stated only per STANDARD.md)"
+            dag.audit_log.append(
+                f"Stage 5 skipped open conjecture `{nid}` (stated without attempting proof)."
+            )
+            continue
 
         head = _extract_signature_head(node.lean_spec)
         node_defs = _scoped_def_names(node, dag, simp_def_names)

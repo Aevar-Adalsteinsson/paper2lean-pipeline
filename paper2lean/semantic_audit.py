@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 from typing import Callable
 
+from .catalog import detect_degenerate_example
 from .config import PipelineConfig
 from .lean_syntax import (
     count_top_level_declarations,
@@ -705,7 +706,7 @@ def lint_node_spec(node: PaperNode, config: PipelineConfig) -> list[AuditFinding
                 )
             )
 
-    # 4. Definition Grounding check
+    # 4. Definition Grounding & Degenerate-Example check (Jordan & Anthropic Golden Library standard)
     if node.kind == NodeKind.DEFINITION and not node.sanity_checks:
         findings.append(
             AuditFinding(
@@ -716,6 +717,23 @@ def lint_node_spec(node: PaperNode, config: PipelineConfig) -> list[AuditFinding
                 suggestion="Add 1-2 `example ... := by decide/rfl` checks to catch definitional drift early.",
             )
         )
+    elif node.sanity_checks:
+        degen_reasons = [
+            r for c in node.sanity_checks if (r := detect_degenerate_example(c)) is not None
+        ]
+        if len(degen_reasons) == len(node.sanity_checks):
+            findings.append(
+                AuditFinding(
+                    severity="warning",
+                    code="DEGENERATE_EXAMPLE",
+                    node_id=node.id,
+                    message=(
+                        f"All {len(degen_reasons)} sanity check(s) appear degenerate "
+                        f"({degen_reasons[0]}), which can mask vacuous or uninhabitable definitions."
+                    ),
+                    suggestion="Add at least one non-degenerate witness from the literature (avoiding bare `Unit`/`Empty`/`True`).",
+                )
+            )
 
     # 5. Non-vacuity check
     has_hypotheses = bool(

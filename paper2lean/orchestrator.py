@@ -7,8 +7,15 @@ import json
 from pathlib import Path
 from typing import Callable
 
+from .catalog import catalog_dag, compute_faithfulness_scores, spec_content_sha256
+from .cleanup import BallooningFinding, BridgeWorkOrder, scan_ballooning, scan_overlapping_definitions
 from .config import PipelineConfig
-from .exporter import export_audit_report, export_blueprint_markdown, export_companion_latex
+from .exporter import (
+    export_audit_report,
+    export_blueprint_markdown,
+    export_companion_latex,
+    export_golden_library_bundle,
+)
 from .formalizer import (
     FormalizerBackend,
     _sha256_file,
@@ -267,6 +274,7 @@ def run_pipeline(
             save_state(dag, state_path)
             resolve_prerequisites(dag, config, extra_indices=extra_library_indices)
             ground_definitions(dag, config, extra_indices=extra_library_indices)
+            catalog_dag(dag)
             save_state(dag, state_path)
 
         # Stage 3 & 4: Populate specs, refactor concisely, sync Lean names, scaffold, audit, freeze
@@ -380,6 +388,12 @@ def run_pipeline(
                 dag, config, approval_callback=approval_callback
             )
             dag.semantic_findings = list(findings)
+            if semantic_ok:
+                # Record post-audit spec digests (STANDARD.md Rule 4)
+                for nid in dag.topological_order:
+                    n = dag.nodes[nid]
+                    if n.kind != NodeKind.ASSUMPTION and n.lean_spec.strip():
+                        n.spec_sha256_at_audit = spec_content_sha256(n.lean_spec)
             save_state(dag, state_path)
             if semantic_ok:
                 # Materialize external Lake dependencies BEFORE freezing so `lake-manifest.json` is pinned
@@ -444,12 +458,29 @@ def run_pipeline(
         companion_tex_path = workspace_dir / "proof_companion.tex"
         if dag is not None and state_dirty and not tampered:
             if not is_symlink_or_junction(workspace_dir):
+                catalog_dag(dag)
+                ballooning_findings: list[BallooningFinding] = scan_ballooning(dag, workspace_dir)
+                bridge_orders: list[BridgeWorkOrder] = scan_overlapping_definitions(
+                    dag, record_faults=False
+                )
+                compute_faithfulness_scores(
+                    dag, faithfulness_threshold=config.faithfulness_threshold
+                )
                 save_state(dag, state_path)
                 blueprint_path = export_blueprint_markdown(dag, blueprint_path)
                 audit_report_path = export_audit_report(dag, findings, verification, audit_report_path)
                 companion_tex_path = export_companion_latex(
                     dag, companion_tex_path, verification=verification
                 )
+                if config.export_golden_library_bundle:
+                    export_golden_library_bundle(
+                        dag,
+                        workspace_dir,
+                        config,
+                        verification=verification,
+                        ballooning=ballooning_findings,
+                        bridge_orders=bridge_orders,
+                    )
 
     return PipelineRunResult(
         dag=dag,

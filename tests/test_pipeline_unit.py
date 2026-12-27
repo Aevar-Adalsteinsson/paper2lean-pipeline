@@ -991,7 +991,7 @@ Should be stripped.
             latex_body="",
             lean_name="edgeDefect",
             lean_spec="def edgeDefect (psi : Nat → Nat → Int) (x y : Nat) : Int := (psi x x + psi y y - psi x y - psi y x)",
-            sanity_checks=["example : edgeDefect (fun _ _ => 0) 0 1 = 0 := rfl"],
+            sanity_checks=["example : edgeDefect (fun i j => if i == j then 3 else 1) 0 1 = 4 := rfl"],
         )
         self.assertEqual(lint_node_spec(fn_def, cfg_core), [])
 
@@ -2741,6 +2741,340 @@ class OptionAMultiFieldHardeningTests(unittest.TestCase):
             self.assertIn(r"positivity", tex)
             self.assertIn(r"{}^{c}", tex)
             self.assertIn(r"\textbf{Accepted}", tex)
+
+
+class GoldenLibraryTests(unittest.TestCase):
+    """Tests for Golden Library structures: Cataloger, Referee, Tribunal, Decision Cards, Cleanup, Palomar."""
+
+    def test_cataloger_degenerate_examples_and_anti_drift_faithfulness_cap(self) -> None:
+        from paper2lean.catalog import (
+            catalog_dag,
+            compute_faithfulness_scores,
+            detect_degenerate_example,
+            spec_content_sha256,
+        )
+        from paper2lean.models import FaultRecord, FaultSeverity
+
+        self.assertIsNotNone(detect_degenerate_example("example : ∃ x : Unit, x = () := ⟨(), rfl⟩"))
+        self.assertIsNotNone(detect_degenerate_example("example : 0 = 0 := rfl"))
+        self.assertIsNone(detect_degenerate_example("example : ∃ p q : ℝ, 1 < p ∧ 1 < q := ⟨2, 2, by norm_num, by norm_num⟩"))
+
+        # Degenerate sanity check triggers DEGENERATE_EXAMPLE warning in semantic_audit
+        degen_node = PaperNode(
+            id="def:degen",
+            kind=NodeKind.DEFINITION,
+            title="Degenerate Structure",
+            latex_body="Convention: we normalize by 1. A trivial structure.",
+            lean_name="DegenStruct",
+            lean_spec="def DegenStruct (x : Int) : Int := x + 1",
+            sanity_checks=["example : ∃ u : Unit, u = () := ⟨(), rfl⟩"],
+            status=NodeStatus.SPEC_AUDITED,
+        )
+        self.assertIn("DEGENERATE_EXAMPLE", {f.code for f in lint_node_spec(degen_node, PipelineConfig())})
+
+        # Upstream faithfulness `min` cap & separate proof credit
+        d1 = PaperNode(
+            id="def:base",
+            kind=NodeKind.DEFINITION,
+            title="Base Def",
+            latex_body=r"\begin{enumerate}\item Clause A.\item Clause B.\end{enumerate}",
+            lean_name="base_def",
+            lean_spec="def base_def (x : Int) : Int := x + 1",
+            sanity_checks=["example : base_def 2 = 3 := rfl"],
+            status=NodeStatus.SPEC_AUDITED,
+        )
+        d1.spec_sha256_at_audit = spec_content_sha256(d1.lean_spec)
+
+        t1 = PaperNode(
+            id="thm:dep",
+            kind=NodeKind.THEOREM,
+            title="Dependent Theorem",
+            latex_body="Follows from Base Def.",
+            lean_name="dep_thm",
+            lean_spec="theorem dep_thm (x : Int) : base_def x = x + 1 := by sorry",
+            lean_proof="theorem dep_thm (x : Int) : base_def x = x + 1 := rfl",
+            dependencies=["def:base"],
+            sanity_checks=["example : ∃ x : Int, x = 2 := ⟨2, rfl⟩"],
+            status=NodeStatus.VERIFIED,
+        )
+        t1.spec_sha256_at_audit = spec_content_sha256(t1.lean_spec)
+
+        conj = PaperNode(
+            id="conj:open",
+            kind=NodeKind.THEOREM,
+            title="Open Conjecture",
+            latex_body="Unproved conjecture.",
+            lean_name="open_conj",
+            lean_spec="theorem open_conj (x : Int) : x = x := by sorry",
+            is_conjecture=True,
+            status=NodeStatus.VERIFIED,
+        )
+
+        dag = PaperDAG(
+            title="Faithfulness Test",
+            source_path="paper.tex",
+            standing_assumptions=["All spaces are finite."],
+            nodes={"def:base": d1, "thm:dep": t1, "conj:open": conj},
+            topological_order=["def:base", "thm:dep", "conj:open"],
+        )
+        self.assertEqual(catalog_dag(dag), 3)
+        self.assertEqual(len(d1.catalog.clauses), 2)
+        self.assertIn("All spaces are finite.", d1.catalog.conventions)
+
+        # If `def:base` has low Referee faithfulness (0.30), `thm:dep` is capped at 0.30 and NOT credited!
+        scores = compute_faithfulness_scores(
+            dag,
+            referee_metrics={
+                "def:base": {"tests_total": 2, "tests_passed": 1, "planted_total": 2, "planted_caught": 0, "readback_agreement": 0.4},
+                "thm:dep": {"tests_total": 2, "tests_passed": 2, "planted_total": 2, "planted_caught": 2, "readback_agreement": 1.0},
+            },
+            faithfulness_threshold=0.75,
+        )
+        self.assertAlmostEqual(scores["def:base"], 0.30, places=2)
+        self.assertAlmostEqual(scores["thm:dep"], 0.30, places=2)
+        self.assertFalse(t1.proof_credited)
+        self.assertFalse(conj.proof_credited)  # open conjectures never earn proof credit
+
+        # Once `def:base` reaches 1.0, `thm:dep` earns proof credit — unless post-audit drift or critical fault stands
+        compute_faithfulness_scores(
+            dag,
+            referee_metrics={
+                "def:base": {"tests_total": 2, "tests_passed": 2, "planted_total": 2, "planted_caught": 2, "readback_agreement": 1.0},
+                "thm:dep": {"tests_total": 2, "tests_passed": 2, "planted_total": 2, "planted_caught": 2, "readback_agreement": 1.0},
+            },
+            faithfulness_threshold=0.75,
+        )
+        self.assertTrue(t1.proof_credited)
+
+        # Standing CRITICAL fault on `def:base` blocks credit on downstream `thm:dep`
+        dag.known_faults.append(
+            FaultRecord(node_id="def:base", severity=FaultSeverity.CRITICAL, code="BAD_DEF", message="mismatch")
+        )
+        compute_faithfulness_scores(
+            dag,
+            referee_metrics={
+                "def:base": {"tests_total": 2, "tests_passed": 2, "planted_total": 2, "planted_caught": 2, "readback_agreement": 1.0},
+                "thm:dep": {"tests_total": 2, "tests_passed": 2, "planted_total": 2, "planted_caught": 2, "readback_agreement": 1.0},
+            },
+            faithfulness_threshold=0.75,
+        )
+        self.assertFalse(t1.proof_credited)
+
+    def test_referee_laser_calibration_blind_tribunal_and_decision_cards(self) -> None:
+        from paper2lean.referee import (
+            DONT_KNOW_OPTION,
+            Referee,
+            Tribunal,
+            create_decision_card,
+            resolve_decision_card,
+        )
+
+        node = PaperNode(
+            id="def:step",
+            kind=NodeKind.DEFINITION,
+            title="Step",
+            latex_body="Step adds 1.",
+            lean_name="step",
+            lean_spec="def step (x : Int) : Int := x + 1",
+            sanity_checks=["example : step 2 = 3 := rfl"],
+        )
+        node.catalog.held_back_tests = ["example : step (-1) = 0 := rfl"]
+        node.catalog.incorrect_variants = ["def step (x : Int) : Int := x + 2"]
+        node.catalog.readback_english = "step maps an integer x to x + 1."
+        dag = PaperDAG(title="Ref Test", source_path="p.tex", nodes={"def:step": node}, topological_order=["def:step"])
+
+        # Fake compiler: passes `x + 1` tests, rejects planted `x + 2` variant
+        def _fake_compiler(_ws, _cfg, src: str):
+            return ("x + 1" in src, "" if "x + 1" in src else "type mismatch")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rep = Referee(compiler=_fake_compiler).evaluate_node(node, dag, Path(tmp), PipelineConfig())
+            self.assertEqual(rep.author_verdict, "PASS")
+            self.assertEqual(rep.held_back_passed, 1)
+            self.assertEqual(rep.planted_caught, 1)
+
+            # If a planted error slips past all tests, Referee returns FAIL + work order
+            rep_leak = Referee(compiler=lambda _w, _c, _s: (True, "")).evaluate_node(
+                node, dag, Path(tmp), PipelineConfig()
+            )
+            self.assertEqual(rep_leak.author_verdict, "FAIL")
+            self.assertEqual(rep_leak.planted_missed_indices, [0])
+            self.assertTrue(any("survived all tests" in w for w in rep_leak.work_orders))
+
+            # Tribunal Track 1: compiled refutation rules REPLACE automatically
+            trib = Tribunal(compiler=lambda _w, _c, s: ("False" in s, ""))
+            r_auto = trib.adjudicate_compiled_refutation(node, "theorem refut : False := ...", Path(tmp), PipelineConfig())
+            self.assertEqual(r_auto.decision, "REPLACE")
+            self.assertEqual(r_auto.track, "compiled_refutation")
+
+            # Tribunal Track 2: blind 3-judge semantic panel (2-of-3 majority picks candidate regardless of A/B order)
+            def _prefer_candidate(_src: str, opt_a: str, opt_b: str) -> str:
+                return "A" if "x + 1" in opt_a else "B"
+
+            def _prefer_incumbent(_src: str, opt_a: str, opt_b: str) -> str:
+                return "A" if "x + 99" in opt_a else "B"
+
+            r_sem = trib.adjudicate_semantic_panel(
+                node,
+                "Step adds 1.",
+                incumbent_spec="def step (x : Int) : Int := x + 99",
+                candidate_spec="def step (x : Int) : Int := x + 1",
+                judges=[_prefer_candidate, _prefer_candidate, _prefer_incumbent],
+                seed=42,
+            )
+            self.assertEqual(r_sem.decision, "REPLACE")
+            self.assertEqual(r_sem.votes_for_replacement, 2)
+            self.assertEqual(r_sem.votes_for_incumbent, 1)
+
+        # Decision Card protocol: appends "Don't know / don't care", human deferral falls back to recommended
+        card = create_decision_card(
+            card_id="DC-01",
+            node_id="def:step",
+            question="Keep wider definition?",
+            context="Matches open-closed TQFT convention.",
+            options=["Keep wider", "Narrow to connected", "Add bridge lemma", "Split module"],
+            recommended_index=0,
+        )
+        self.assertEqual(card.options[-1], DONT_KNOW_OPTION)
+        resolved = resolve_decision_card(
+            card,
+            PipelineMode.INTERACTIVE,
+            human_callback=lambda c: (len(c.options) - 1, "Unsure"),
+        )
+        self.assertEqual(resolved.chosen_index, 0)
+        self.assertEqual(resolved.decided_by, "human")
+
+    def test_balloonist_bridger_conjecture_skip_and_golden_library_bundle_export(self) -> None:
+        from paper2lean.cleanup import scan_ballooning, scan_overlapping_definitions
+        from paper2lean.exporter import export_golden_library_bundle
+        from paper2lean.models import VerificationReport
+        from paper2lean.prover import prove_dag
+
+        d1 = PaperNode(
+            id="def:energy1",
+            kind=NodeKind.DEFINITION,
+            title="Pair Quadratic Energy",
+            latex_body="Quadratic pair energy.",
+            lean_name="pair_energy",
+            lean_spec="def pair_energy (a b : Int) : Int := a * a + b * b",
+            concept_groundings=[
+                LibraryHit(
+                    library="mathlib",
+                    declaration_name="Mathlib.PairEnergy",
+                    signature="Int -> Int -> Int",
+                    source_ref="Mathlib",
+                    score=0.90,
+                    axioms_clean=True,
+                )
+            ],
+            status=NodeStatus.SPEC_AUDITED,
+        )
+        d2 = PaperNode(
+            id="def:energy2",
+            kind=NodeKind.DEFINITION,
+            title="Pair Quadratic Energy Duplicate",
+            latex_body="Same quadratic pair energy.",
+            lean_name="pair_energy_dup",
+            lean_spec="def pair_energy_dup (a b : Int) : Int := a * a + b * b",
+            status=NodeStatus.SPEC_AUDITED,
+        )
+        t_bloat = PaperNode(
+            id="thm:bloated",
+            kind=NodeKind.THEOREM,
+            title="Bloated Theorem",
+            latex_body="Statement.",
+            lean_name="bloated_thm",
+            lean_spec="theorem bloated_thm : 1 = 1 := by sorry",
+            lean_proof="def hidden_helper := 0\ntheorem bloated_thm : 1 = 1 := rfl",
+            status=NodeStatus.VERIFIED,
+            proof_lines_after_min=2,
+        )
+        t_bloat.catalog.openly_stated_differences = ["Assumes finite domain rather than countable."]
+        conj = PaperNode(
+            id="conj:rh",
+            kind=NodeKind.THEOREM,
+            title="Open Conjecture",
+            latex_body="Conjecture statement.",
+            lean_name="open_conj_rh",
+            lean_spec="theorem open_conj_rh : 1 = 1 := by sorry",
+            is_conjecture=True,
+            status=NodeStatus.SPEC_AUDITED,
+        )
+        dag = PaperDAG(
+            title="Golden Bundle Test",
+            source_path="paper.tex",
+            nodes={"def:energy1": d1, "def:energy2": d2, "thm:bloated": t_bloat, "conj:rh": conj},
+            topological_order=["def:energy1", "def:energy2", "thm:bloated", "conj:rh"],
+        )
+
+        # Balloonist catches hidden inline `def hidden_helper`
+        bal = scan_ballooning(dag, max_proof_lines=20)
+        self.assertTrue(any(b.flagged and "hidden_helper" in b.inline_defs for b in bal))
+
+        # Bridger catches duplicate definitions + library overlap and emits COMPARISON_OWED faults
+        orders = scan_overlapping_definitions(dag, similarity_threshold=0.70, record_faults=True)
+        self.assertTrue(any(o.overlap_kind == "internal_definition" for o in orders))
+        self.assertTrue(any(o.overlap_kind == "library_hit" for o in orders))
+        self.assertTrue(any(f.code == "COMPARISON_OWED" for f in dag.known_faults))
+
+        # Conjecture node is skipped cleanly in prove_dag (zero proving work attempted)
+        cfg = PipelineConfig(
+            enable_lean_explore=False,
+            extra_kernels=[["lean4lean", "Proofs.Solution"]],
+            faithfulness_threshold=0.70,
+        )
+        self.assertEqual(cfg.extra_kernels, [["lean4lean", "Proofs.Solution"]])
+        with self.assertRaises(ValueError):
+            PipelineConfig(faithfulness_threshold=1.5)
+        with self.assertRaises(ValueError):
+            PipelineConfig(extra_kernels=[[]])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            # Export full Golden Library bundle + Palomar `formalization.yaml`
+            ver = VerificationReport(
+                accepted=True,
+                sandboxed=False,
+                build_ok=True,
+                comparator_ok=True,
+                check_ok=True,
+                static_audit_ok=True,
+                axioms_used=["Classical.choice", "Quot.sound", "propext"],
+                kernel_verdicts={"lean4_primary": "PASS", "lean4lean": "PASS"},
+            )
+            written = export_golden_library_bundle(
+                dag, ws, cfg, verification=ver, ballooning=bal, bridge_orders=orders
+            )
+            for key in (
+                "formalization_yaml",
+                "pinnacles_results_csv",
+                "pinnacles_axioms_csv",
+                "pinnacles_differences_csv",
+                "audit_known_faults_csv",
+                "audit_ballooning_csv",
+                "audit_bridge_csv",
+                "audit_decision_cards_json",
+                "english_readbacks_md",
+                "docs_conventions_md",
+            ):
+                self.assertTrue(written[key].is_file(), f"Missing exported file {key}")
+            yaml_text = written["formalization_yaml"].read_text(encoding="utf-8")
+            self.assertIn("lean4lean: \"PASS\"", yaml_text)
+            self.assertIn("is_conjecture: true", yaml_text)
+            self.assertIn("Assumes finite domain", yaml_text)
+
+            # Verify prove_dag skips open conjecture without invoking Lean
+            dag_conj_only = PaperDAG(
+                title="Conj Only",
+                source_path="p.tex",
+                nodes={"conj:rh": conj},
+                topological_order=["conj:rh"],
+            )
+            from unittest import mock
+
+            with mock.patch("paper2lean.prover._ensure_defs_built", return_value=(True, "")):
+                outs = prove_dag(dag_conj_only, ws, PipelineConfig())
+            self.assertIn("SKIPPED", outs["conj:rh"])
 
 
 if __name__ == "__main__":

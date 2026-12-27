@@ -1916,7 +1916,36 @@ def verify_lean_project(
         errors.append(f"Forbidden axioms detected: {forbidden_axioms}")
         check_ok = False
 
-    accepted = static_ok and build_ok and comparator_ok and check_ok
+    kernel_verdicts: dict[str, str] = {
+        "lean4_primary": "PASS" if (build_ok and comparator_ok and check_ok) else "FAIL"
+    }
+
+    # Multi-kernel cross-check (Thomas Hales / Kevin Buzzard Question 4):
+    # run any configured independent external Lean 4 kernels (e.g., lean4lean, nanoda_bin).
+    extra_kernels_ok = True
+    if config.extra_kernels and build_ok and comparator_ok and check_ok:
+        for idx, kcmd in enumerate(config.extra_kernels):
+            klabel = Path(kcmd[0]).name or f"extra_kernel_{idx + 1}"
+            if klabel in kernel_verdicts:
+                klabel = f"{klabel}_{idx + 1}"
+            if shutil.which(kcmd[0]) is None and not Path(kcmd[0]).is_file():
+                kernel_verdicts[klabel] = "ERROR (binary not found)"
+                errors.append(f"Configured extra kernel `{kcmd[0]}` not found on PATH.")
+                extra_kernels_ok = False
+                continue
+            run_kcmd = _maybe_sandbox_cmd(kcmd, project_dir, use_bwrap=use_bwrap)
+            k_rc, k_out, k_err = _run_subprocess(run_kcmd, project_dir, timeout=300)
+            if k_rc == 0:
+                kernel_verdicts[klabel] = "PASS"
+            else:
+                kernel_verdicts[klabel] = f"FAIL (rc={k_rc})"
+                errors.append(
+                    f"External kernel `{klabel}` rejected (rc={k_rc}): "
+                    f"{(k_err or k_out).strip()[:400]}"
+                )
+                extra_kernels_ok = False
+
+    accepted = static_ok and build_ok and comparator_ok and check_ok and extra_kernels_ok
     return VerificationReport(
         accepted=accepted,
         sandboxed=bool(comp_json.get("sandboxed", False)),
@@ -1929,4 +1958,5 @@ def verify_lean_project(
         warnings=warnings,
         raw_comparator_json=comp_json,
         raw_check_json=check_json,
+        kernel_verdicts=kernel_verdicts,
     )

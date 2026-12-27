@@ -25,6 +25,7 @@ _ALLOWED_TOML_KEYS: dict[str, set[str]] = {
         "max_repair_turns",
         "autoformalize",
         "enable_spec_refactor",
+        "export_golden_library_bundle",
     },
     "retrieval": {
         "secondary_libraries",
@@ -51,6 +52,8 @@ _ALLOWED_TOML_KEYS: dict[str, set[str]] = {
         "paranoid_kernels",
         "require_non_vacuity_witnesses",
         "junk_value_strict",
+        "extra_kernels",
+        "faithfulness_threshold",
     },
 }
 
@@ -79,6 +82,21 @@ def _expect_str_list(val: Any, key: str) -> list[str]:
     return list(val)
 
 
+def _expect_str_list_list(val: Any, key: str) -> list[list[str]]:
+    if not isinstance(val, list) or not all(
+        isinstance(row, list) and len(row) > 0 and all(isinstance(x, str) and x.strip() for x in row)
+        for row in val
+    ):
+        raise ValueError(f"Config key `{key}` must be a list of non-empty string argv lists, got {val!r}")
+    return [list(row) for row in val]
+
+
+def _expect_unit_float(val: Any, key: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 <= float(val) <= 1.0):
+        raise ValueError(f"Config key `{key}` must be a number in [0.0, 1.0], got {val!r}")
+    return float(val)
+
+
 @dataclass
 class PipelineConfig:
     mode: PipelineMode = PipelineMode.INTERACTIVE
@@ -89,6 +107,7 @@ class PipelineConfig:
     max_repair_turns: int = 5
     autoformalize: bool = True
     enable_spec_refactor: bool = True
+    export_golden_library_bundle: bool = True
 
     # Retrieval / cross-library fallback (search 1-2 secondary libs, else formalize from scratch)
     secondary_libraries: list[str] = field(default_factory=lambda: ["atlas", "paperlib"])
@@ -119,6 +138,8 @@ class PipelineConfig:
     paranoid_kernels: bool = False
     require_non_vacuity_witnesses: bool = True
     junk_value_strict: bool = True
+    extra_kernels: list[list[str]] = field(default_factory=list)
+    faithfulness_threshold: float = 0.0
 
     def __post_init__(self) -> None:
         if not is_official_lean_toolchain(self.lean_toolchain):
@@ -134,6 +155,8 @@ class PipelineConfig:
         _expect_pos_int(self.tier0_timeout_seconds, "tier0_timeout_seconds")
         _expect_pos_int(self.max_tokens_per_node, "max_tokens_per_node")
         _expect_pos_int(self.proof_golf_min_lines, "proof_golf_min_lines")
+        _expect_unit_float(self.faithfulness_threshold, "faithfulness_threshold")
+        _expect_str_list_list(self.extra_kernels, "extra_kernels")
         for pref in self.allowed_import_prefixes:
             cleaned = pref.rstrip(".")
             if not is_valid_lean_ident(cleaned):
@@ -188,6 +211,10 @@ class PipelineConfig:
             enable_spec_refactor=_expect_bool(
                 p.get("enable_spec_refactor", d.enable_spec_refactor),
                 "pipeline.enable_spec_refactor",
+            ),
+            export_golden_library_bundle=_expect_bool(
+                p.get("export_golden_library_bundle", d.export_golden_library_bundle),
+                "pipeline.export_golden_library_bundle",
             ),
             secondary_libraries=_expect_str_list(
                 r.get("secondary_libraries", d.secondary_libraries),
@@ -254,5 +281,12 @@ class PipelineConfig:
             ),
             junk_value_strict=_expect_bool(
                 v.get("junk_value_strict", d.junk_value_strict), "verification.junk_value_strict"
+            ),
+            extra_kernels=_expect_str_list_list(
+                v.get("extra_kernels", list(d.extra_kernels)), "verification.extra_kernels"
+            ),
+            faithfulness_threshold=_expect_unit_float(
+                v.get("faithfulness_threshold", d.faithfulness_threshold),
+                "verification.faithfulness_threshold",
             ),
         )
