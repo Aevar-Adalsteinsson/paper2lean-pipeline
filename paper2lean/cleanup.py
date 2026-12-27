@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 import re
 
+from .formalizer import is_reparse_or_escape
 from .lean_syntax import extract_declared_name, split_declaration_head, strip_lean_comments
 from .models import FaultRecord, FaultSeverity, NodeKind, PaperDAG
 from .retrieval import _score_overlap, _tokenize
@@ -77,7 +78,8 @@ def scan_ballooning(
             continue
         head = strip_lean_comments(split_declaration_head(cleaned)).strip()
         body = cleaned[len(head) :] if head and cleaned.startswith(head) else cleaned
-        body_lines = [ln for ln in body.splitlines() if ln.strip() and not ln.strip().startswith(":=")]
+        body = re.sub(r"^\s*:=\s*(?:by\b)?", "", body, count=1).strip()
+        body_lines = [ln for ln in body.splitlines() if ln.strip()]
         proof_loc = max(node.proof_lines_after_min, len(body_lines))
 
         inline_defs = [m.group(1) for m in _INLINE_DEF_RE.finditer(cleaned)]
@@ -113,8 +115,13 @@ def scan_ballooning(
 
     # Also scan `Proofs/Solution.lean` on disk for any uncataloged top-level defs/lemmas
     if project_dir is not None:
-        sol_path = project_dir / "Proofs" / "Solution.lean"
-        if sol_path.is_file():
+        proofs_dir = project_dir / "Proofs"
+        sol_path = proofs_dir / "Solution.lean"
+        if (
+            not is_reparse_or_escape(proofs_dir, project_dir)
+            and not is_reparse_or_escape(sol_path, proofs_dir)
+            and sol_path.is_file()
+        ):
             sol_clean = strip_lean_comments(sol_path.read_text(encoding="utf-8", errors="replace"))
             extra_defs = [m.group(1) for m in _INLINE_DEF_RE.finditer(sol_clean)]
             extra_lemmas = [

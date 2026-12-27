@@ -421,7 +421,10 @@ class SemanticAuditAndSecurityTests(unittest.TestCase):
             self.assertFalse((ws / ".lake" / "build").exists())
 
             # Round-5 M1: bwrap mounts project_dir after `--tmpfs /tmp`
-            bwrap_cmd = _maybe_sandbox_cmd(["lake", "build"], Path("/tmp/p2l_test"), use_bwrap=True)
+            from unittest import mock
+
+            with mock.patch("paper2lean.verifier._resolve_bwrap_binary", return_value=Path("/usr/bin/bwrap")):
+                bwrap_cmd = _maybe_sandbox_cmd(["lake", "build"], Path("/tmp/p2l_test"), use_bwrap=True)
             self.assertLess(bwrap_cmd.index("/tmp"), bwrap_cmd.index(str(Path("/tmp/p2l_test").resolve())))
 
     def test_comparator_config_rejects_self_comparison_and_extra_axioms(self) -> None:
@@ -1186,7 +1189,7 @@ Should be stripped.
                 self.assertIn("keep1", best)
 
             # 2. Stage 3.5 verify_spec_equivalence respects require_sandbox=True when bwrap missing
-            with mock.patch("shutil.which", return_value=None):
+            with mock.patch("paper2lean.verifier._resolve_bwrap_binary", return_value=None):
                 ok_sb, msg_sb = verify_spec_equivalence(
                     ws,
                     PipelineConfig(require_sandbox=True),
@@ -2185,7 +2188,7 @@ Unrelated lemma in next section.
             # `_maybe_sandbox_cmd` keeps local dep read-only by default and mounts `<dep>/.lake/packages` `--ro-bind` when writable
             (clean_dep / ".lake" / "packages").mkdir(parents=True, exist_ok=True)
             (ws_pre / ".lake").mkdir(exist_ok=True)
-            with mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+            with mock.patch("paper2lean.verifier._resolve_bwrap_binary", return_value=Path("/usr/bin/bwrap")):
                 ro_cmd = _maybe_sandbox_cmd(["lake", "lean", "x.lean"], ws_pre, use_bwrap=True)
                 self.assertNotIn(str((clean_dep / ".lake").resolve()), ro_cmd)
                 rw_cmd = _maybe_sandbox_cmd(
@@ -2442,8 +2445,35 @@ class OptionBMathlibHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             (ws / "lean-toolchain").write_text("leanprover/lean4:v4.37.0-rc1\n", encoding="utf-8")
-            (ws / "lakefile.toml").write_text('name = "P"\n', encoding="utf-8")
-            (ws / "lake-manifest.json").write_text("{}\n", encoding="utf-8")
+            (ws / "lakefile.toml").write_text(
+                'name = "P"\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n'
+                '[[require]]\nname = "mathlib"\nscope = "leanprover-community"\nrev = "v4.37.0-rc1"\n'
+                '[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                encoding="utf-8",
+            )
+            (ws / "lake-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1.3.0",
+                        "packagesDir": ".lake/packages",
+                        "packages": [
+                            {
+                                "type": "git",
+                                "name": "mathlib",
+                                "url": "https://github.com/leanprover-community/mathlib4",
+                                "rev": "0123456789abcdef0123456789abcdef01234567",
+                                "configFile": "lakefile.lean",
+                                "subDir": None,
+                                "manifestFile": "lake-manifest.json",
+                            }
+                        ],
+                        "name": "P",
+                        "lakeDir": ".lake",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
             (ws / ".lake" / "packages" / "mathlib").mkdir(parents=True)
 
             cfg = PipelineConfig(use_mathlib=True)
@@ -2901,9 +2931,22 @@ class GoldenLibraryTests(unittest.TestCase):
             self.assertEqual(rep_leak.planted_missed_indices, [0])
             self.assertTrue(any("survived all tests" in w for w in rep_leak.work_orders))
 
-            # Tribunal Track 1: compiled refutation rules REPLACE automatically
-            trib = Tribunal(compiler=lambda _w, _c, s: ("False" in s, ""))
-            r_auto = trib.adjudicate_compiled_refutation(node, "theorem refut : False := ...", Path(tmp), PipelineConfig())
+            # Tribunal Track 1: compiled refutation rejects bogus/empty/wrong-name refutations (C1)
+            # and rules REPLACE automatically ONLY on valid `_p2l_refutation` matching expected type
+            trib = Tribunal(compiler=lambda _w, _c, s: ("_p2l_refutation" in s and "step 0 ≠ 1" in s, ""))
+            r_bad_empty = trib.adjudicate_compiled_refutation(node, "", Path(tmp), PipelineConfig(), expected_refutation_type="step 0 ≠ 1")
+            self.assertEqual(r_bad_empty.decision, "KEEP_INCUMBENT")
+            r_bad_dummy = trib.adjudicate_compiled_refutation(
+                node, "theorem dummy : True := trivial", Path(tmp), PipelineConfig(), expected_refutation_type="step 0 ≠ 1"
+            )
+            self.assertEqual(r_bad_dummy.decision, "KEEP_INCUMBENT")
+            r_auto = trib.adjudicate_compiled_refutation(
+                node,
+                "theorem _p2l_refutation : step 0 ≠ 1 := by decide",
+                Path(tmp),
+                PipelineConfig(),
+                expected_refutation_type="step 0 ≠ 1",
+            )
             self.assertEqual(r_auto.decision, "REPLACE")
             self.assertEqual(r_auto.track, "compiled_refutation")
 
@@ -3059,7 +3102,8 @@ class GoldenLibraryTests(unittest.TestCase):
             ):
                 self.assertTrue(written[key].is_file(), f"Missing exported file {key}")
             yaml_text = written["formalization_yaml"].read_text(encoding="utf-8")
-            self.assertIn("lean4lean: \"PASS\"", yaml_text)
+            self.assertIn('"lean4lean": "PASS"', yaml_text)
+            self.assertIn("ai_assisted: false", yaml_text)
             self.assertIn("is_conjecture: true", yaml_text)
             self.assertIn("Assumes finite domain", yaml_text)
 
@@ -3075,6 +3119,849 @@ class GoldenLibraryTests(unittest.TestCase):
             with mock.patch("paper2lean.prover._ensure_defs_built", return_value=(True, "")):
                 outs = prove_dag(dag_conj_only, ws, PipelineConfig())
             self.assertIn("SKIPPED", outs["conj:rh"])
+
+    def test_code_review_critical_high_and_medium_regression_fixes(self) -> None:
+        from paper2lean.catalog import compute_faithfulness_scores, detect_degenerate_example
+        from paper2lean.cleanup import scan_ballooning
+        from paper2lean.exporter import export_companion_latex, export_palomar_manifest
+        from paper2lean.formalizer import build_formalizer_backend
+        from paper2lean.models import FaultRecord, FaultSeverity, VerificationReport
+        from paper2lean.prover import _snapshot_lake_packages_digests
+        from paper2lean.referee import ProbeResult, Referee, Tribunal, create_decision_card
+
+        # C2: Referee distinguishes `infra_error` from `type_error` (never credits infra_error as planted_caught!)
+        # and audits theorem specs separately (allowing body-only `sorry` while forbidding `sorry` in tests)
+        thm_node = PaperNode(
+            id="thm:pos",
+            kind=NodeKind.THEOREM,
+            title="Positivity",
+            latex_body="x + 1 > 0.",
+            lean_name="pos_thm",
+            lean_spec="theorem pos_thm (x : Nat) : x + 1 > 0 := by sorry",
+            sanity_checks=["example : ∃ x : Nat, x + 1 > 0 := ⟨2, by omega⟩"],
+        )
+        thm_node.catalog.incorrect_variants = ["theorem pos_thm (x : Nat) : x > 0 := by sorry"]
+        thm_node.catalog.readback_english = "For all natural x, x + 1 > 0."
+        dag_t = PaperDAG(title="T", source_path="p.tex", nodes={"thm:pos": thm_node}, topological_order=["thm:pos"])
+        with tempfile.TemporaryDirectory() as tmp:
+            rep_infra = Referee(compiler=lambda _w, _c, _s: ProbeResult("infra_error", diag="no bwrap")).evaluate_node(
+                thm_node, dag_t, Path(tmp), PipelineConfig()
+            )
+            self.assertEqual(rep_infra.planted_caught, 0)
+            self.assertGreater(rep_infra.infra_errors, 0)
+            self.assertEqual(rep_infra.author_verdict, "FAIL")
+
+            # Missing readback fails closed!
+            thm_node.catalog.readback_english = ""
+            rep_no_rb = Referee(compiler=lambda _w, _c, s: ProbeResult("compiled" if "x + 1 > 0" in s else "type_error")).evaluate_node(
+                thm_node, dag_t, Path(tmp), PipelineConfig()
+            )
+            self.assertEqual(rep_no_rb.author_verdict, "FAIL")
+
+        # C3: Conjectures ingested with `is_conjecture=True`, excluded from Proofs/Solution.lean & comparator.json
+        tex_conj = (
+            "\\documentclass{article}\n"
+            "\\newtheorem{theorem}{Theorem}\n"
+            "\\newtheorem{conjecture}{Conjecture}\n"
+            "\\newcommand\\bt{\\begin{theorem}}\n"
+            "\\newcommand\\et{\\end{theorem}}\n"
+            "\\providecommand{\\thmref}[1]{\\textbf{Theorem~\\ref{#1}}}\n"
+            "\\begin{document}\n"
+            "Line break test: $a = b$ \\\\ bt = 0.\n"
+            "\\bt\\label{th:one} Trivial. \\et\n"
+            "\\begin{conjecture}\\label{conj:open} Open claim citing \\thmref{th:one}. \\end{conjecture}\n"
+            "\\end{document}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp) / "conj.tex"
+            tp.write_text(tex_conj, encoding="utf-8")
+            dag_c = ingest_latex(tp)
+            self.assertEqual(set(dag_c.nodes.keys()), {"th:one", "conj:open"})
+            self.assertFalse(dag_c.nodes["th:one"].is_conjecture)
+            self.assertTrue(dag_c.nodes["conj:open"].is_conjecture)
+            self.assertIn("th:one", dag_c.nodes["conj:open"].dependencies)
+
+            dag_c.nodes["th:one"].lean_spec = "theorem th_one : 1 = 1 := by sorry"
+            dag_c.nodes["conj:open"].lean_spec = "theorem conj_open : 2 = 2 := by sorry"
+            ws_c = Path(tmp) / "ws_conj"
+            scaffold_lean_workspace(ws_c, dag_c, PipelineConfig())
+            comp_c = json.loads((ws_c / "comparator.json").read_text(encoding="utf-8"))
+            sol_c = (ws_c / "Proofs" / "Solution.lean").read_text(encoding="utf-8")
+            chal_c = (ws_c / "Specs" / "Challenge.lean").read_text(encoding="utf-8")
+            self.assertEqual(comp_c["theorem_names"], ["th_one"])
+            self.assertIn("th_one", sol_c)
+            self.assertNotIn("conj_open", sol_c)
+            self.assertIn("conj_open", chal_c)
+
+        # H1: `extra_kernels` rejects arbitrary binaries and path separators
+        with self.assertRaises(ValueError):
+            PipelineConfig(extra_kernels=[["/bin/sh", "-c", "id"]])
+        with self.assertRaises(ValueError):
+            PipelineConfig(extra_kernels=[["python", "-c", "print(1)"]])
+
+        # H2: `_snapshot_lake_packages_digests` hashes `.git/hooks/*` & `.git/config` even on large trees
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_g = Path(tmp)
+            hook = ws_g / ".lake" / "packages" / "pkg" / ".git" / "hooks" / "post-checkout"
+            hook.parent.mkdir(parents=True)
+            hook.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            d_before, links_before = _snapshot_lake_packages_digests(ws_g)
+            self.assertEqual(links_before, [])
+            self.assertIn(Path("pkg/.git/hooks/post-checkout"), d_before)
+            hook.write_text("#!/bin/sh\necho pwn\n", encoding="utf-8")
+            d_after, _ = _snapshot_lake_packages_digests(ws_g)
+            self.assertNotEqual(d_before, d_after)
+
+        # H3: `compute_faithfulness_scores` propagates Lean symbol deps (even with empty `node.dependencies`)
+        # and does NOT credit unexecuted `held_back_tests`
+        d_raw = PaperNode(
+            id="def:hidden",
+            kind=NodeKind.DEFINITION,
+            title="Hidden",
+            latex_body="",
+            lean_name="hidden_def",
+            lean_spec="def hidden_def (x : Nat) : Nat := x + 1",
+            status=NodeStatus.SPEC_AUDITED,
+        )
+        t_uses = PaperNode(
+            id="thm:uses_hidden",
+            kind=NodeKind.THEOREM,
+            title="Uses Hidden",
+            latex_body="",
+            lean_name="uses_hidden_thm",
+            lean_spec="theorem uses_hidden_thm (x : Nat) : hidden_def x = x + 1 := by sorry",
+            lean_proof="theorem uses_hidden_thm (x : Nat) : hidden_def x = x + 1 := rfl",
+            dependencies=[],  # NO LaTeX edge!
+            sanity_checks=["example : ∃ x : Nat, x = 2 := ⟨2, rfl⟩"],
+            status=NodeStatus.VERIFIED,
+        )
+        t_uses.catalog.held_back_tests = ["example : hidden_def 5 = 6 := rfl"] * 4
+        dag_h3 = PaperDAG(
+            title="H3",
+            source_path="p.tex",
+            nodes={"def:hidden": d_raw, "thm:uses_hidden": t_uses},
+            topological_order=["def:hidden", "thm:uses_hidden"],
+            known_faults=[FaultRecord(node_id="def:hidden", severity=FaultSeverity.CRITICAL, code="BAD", message="broken")],
+        )
+        scores_h3 = compute_faithfulness_scores(dag_h3, faithfulness_threshold=0.70)
+        self.assertFalse(t_uses.proof_credited)
+        self.assertLess(scores_h3["thm:uses_hidden"], 0.70)
+
+        # H5: Tribunal strict vote parsing handles `"Option A"` vs `"ABSTAIN"` & DecisionCard rejects DONT_KNOW-only
+        trib_h5 = Tribunal()
+        r_opt = trib_h5.adjudicate_semantic_panel(
+            d_raw,
+            "src",
+            incumbent_spec="def a := 1",
+            candidate_spec="def a := 2",
+            judges=[
+                lambda _s, a, b: "Option A" if ":= 2" in a else "Option B",
+                lambda _s, a, b: "Option A" if ":= 2" in a else "Option B",
+                lambda _s, _a, _b: "ABSTAIN",
+            ],
+            seed=7,
+        )
+        self.assertEqual(r_opt.decision, "REPLACE")
+        self.assertEqual(r_opt.votes_for_replacement, 2)
+        self.assertEqual(r_opt.votes_for_incumbent, 0)
+        with self.assertRaises(ValueError):
+            create_decision_card("DC-bad", "n", "q", "c", ["Don't know / don't care", "   "])
+
+        # M4: `1 / (Real.exp x - 1)` & `- 1 < x` & `¬ (0 < x)` caught; `0 < (n : ℝ)` accepted
+        cfg_m = PipelineConfig(use_mathlib=True, junk_value_strict=True)
+        for bad_spec in (
+            "theorem t_exp (x : ℝ) : 1 / (Real.exp x - 1) = 0 := by sorry",
+            "theorem t_neg (x : ℝ) (h : - 1 < x) : 1 / x = 0 := by sorry",
+            "theorem t_not (x : ℝ) (h : ¬ (0 < x)) : 1 / x = 0 := by sorry",
+        ):
+            bad_n = PaperNode(
+                id="b", kind=NodeKind.THEOREM, title="B", latex_body="",
+                lean_name=extract_declared_name(bad_spec) or "b", lean_spec=bad_spec,
+            )
+            self.assertIn("JUNK_DIV_ZERO", {f.code for f in lint_node_spec(bad_n, cfg_m)}, bad_spec)
+        good_ascribed = PaperNode(
+            id="g", kind=NodeKind.THEOREM, title="G", latex_body="", lean_name="g_ok",
+            lean_spec="theorem g_ok (n : ℕ) (h : 0 < (n : ℝ)) : 0 ≤ Real.log (n : ℝ) := by sorry",
+            sanity_checks=["example : ∃ n : ℕ, 0 < (n : ℝ) := ⟨2, by norm_num⟩"],
+        )
+        self.assertEqual(lint_node_spec(good_ascribed, cfg_m), [])
+
+        # M3 + L2 + L3 + L4 + L5 quick checks
+        self.assertIsNone(detect_degenerate_example("example : myInter {1, 2} {3, 4} = ∅ := by decide"))
+        self.assertIsNotNone(detect_degenerate_example("example : ∃ s : Set Nat, s = ∅ := ⟨∅, rfl⟩"))
+        bal_1line = scan_ballooning(dag_h3)
+        self.assertEqual(bal_1line[0].proof_lines, 1)
+        cfg_ref = PipelineConfig(autoformalize=False, enable_spec_refactor=True, prover_backend="openai_compat")
+        self.assertIsNotNone(build_formalizer_backend(cfg_ref, for_refactor=True))
+
+        t_m3 = PaperNode(
+            id="th:m3",
+            kind=NodeKind.THEOREM,
+            title="Bounds on [0, 1] with ∞",
+            latex_body=r"For $x \in [0, 1]$, $$x^2 + 1 \le 2$$ and \(x \ne \infty\).",
+            lean_name="th_m3",
+            lean_spec="theorem th_m3 : 1 = 1 := by sorry",
+            lean_proof="theorem th_m3 : 1 = 1 := rfl",
+            status=NodeStatus.VERIFIED,
+        )
+        dag_m3 = PaperDAG(title="M3", source_path="p.tex", nodes={"th:m3": t_m3}, topological_order=["th:m3"])
+        with tempfile.TemporaryDirectory() as tmp:
+            ctex = export_companion_latex(dag_m3, Path(tmp) / "comp.tex").read_text(encoding="utf-8")
+            self.assertTrue(all(ord(c) <= 127 for c in ctex))
+            self.assertIn("Bounds on [0, 1{]}", ctex)
+            self.assertIn(r"\infty", ctex)
+
+    def test_round2_adversarial_review_regression_fixes(self) -> None:
+        import csv
+        import os
+        from unittest import mock
+
+        from paper2lean.catalog import compute_faithfulness_scores, spec_content_sha256
+        from paper2lean.exporter import export_golden_library_bundle
+        from paper2lean.formalizer import freeze_specs_manifest
+        from paper2lean.orchestrator import run_pipeline, save_state
+        from paper2lean.prover import _snapshot_lake_packages_digests
+        from paper2lean.referee import (
+            ProbeResult,
+            Referee,
+            Tribunal,
+            _check_axioms_stdout,
+            _run_lean_probe_raw,
+            create_decision_card,
+        )
+        from paper2lean.verifier import _resolve_binary_on_explicit_path
+
+        # H-1: `_check_axioms_stdout` allows `sorryAx` ONLY when `allow_sorry_ax=True` (still rejects
+        # `Lean.trustCompiler`), and `_run_lean_probe_raw` returns `infra_error` (never `type_error`)
+        # on axiom-check failure so planted errors never get false credit.
+        ok_def, _ = _check_axioms_stdout(
+            "'_p2l_ref_test' depends on axioms: [sorryAx]",
+            "_p2l_ref_test",
+            ["propext", "Classical.choice", "Quot.sound"],
+            allow_sorry_ax=False,
+        )
+        self.assertFalse(ok_def)
+        ok_thm, _ = _check_axioms_stdout(
+            "'_p2l_ref_test' depends on axioms: [propext, sorryAx]",
+            "_p2l_ref_test",
+            ["propext", "Classical.choice", "Quot.sound"],
+            allow_sorry_ax=True,
+        )
+        self.assertTrue(ok_thm)
+        bad_trust, _ = _check_axioms_stdout(
+            "'_p2l_ref_test' depends on axioms: [sorryAx, Lean.trustCompiler]",
+            "_p2l_ref_test",
+            ["propext", "Classical.choice", "Quot.sound"],
+            allow_sorry_ax=True,
+        )
+        self.assertFalse(bad_trust)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            with mock.patch(
+                "paper2lean.referee._run_subprocess",
+                return_value=(0, "'_p2l_ref_test' depends on axioms: [Lean.trustCompiler]\n", ""),
+            ):
+                res_ax = _run_lean_probe_raw(
+                    ws,
+                    PipelineConfig(),
+                    "theorem _p2l_ref_test : True := trivial\n#print axioms _root_._p2l_ref_test\n",
+                    expected_axiom_decl="_p2l_ref_test",
+                    allow_sorry_ax=True,
+                )
+            self.assertEqual(res_ax.status, "infra_error")
+
+            # M-3: `_run_lean_probe_raw` rejects tampered `lakefile.toml` with `moreLeanArgs`
+            (ws / "lakefile.toml").write_text(
+                'name = "P"\nmoreLeanArgs = ["-Ddebug.skipKernelTC=true"]\n'
+                '[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n'
+                '[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                encoding="utf-8",
+            )
+            with mock.patch("paper2lean.referee._run_subprocess") as m_sub:
+                res_lf = _run_lean_probe_raw(ws, PipelineConfig(), "theorem t : True := trivial\n")
+            self.assertEqual(res_lf.status, "infra_error")
+            self.assertIn("DISALLOWED_LAKEFILE_KEYS", res_lf.diag)
+            m_sub.assert_not_called()
+
+        # H-2: Referee rejects empty/comment-only tests & all-degenerate tests even if
+        # `catalog.non_degenerate_examples` holds a non-empty string!
+        def_node = PaperNode(
+            id="def:h2",
+            kind=NodeKind.DEFINITION,
+            title="H2 Def",
+            latex_body="Double a natural.",
+            lean_name="dbl",
+            lean_spec="def dbl (n : Nat) : Nat := 2 * n",
+            sanity_checks=["-- comment only test"],
+        )
+        def_node.catalog.readback_english = "Doubles a natural number."
+        def_node.catalog.non_degenerate_examples = ["dbl 3 = 6 (uncompiled prose)"]
+        dag_h2 = PaperDAG(title="H2", source_path="p.tex", nodes={"def:h2": def_node}, topological_order=["def:h2"])
+        with tempfile.TemporaryDirectory() as tmp:
+            rep_empty = Referee(compiler=lambda _w, _c, _s: ProbeResult("compiled")).evaluate_node(
+                def_node, dag_h2, Path(tmp), PipelineConfig()
+            )
+            self.assertEqual(rep_empty.author_verdict, "FAIL")
+            self.assertEqual(rep_empty.tests_passed, 0)
+            self.assertEqual(rep_empty.non_degenerate_witness_count, 0)
+
+            # All-degenerate tests (`0 = 0`) also FAIL even with `catalog.non_degenerate_examples` populated
+            def_node.sanity_checks = ["example : 0 = 0 := rfl"]
+            rep_deg = Referee(compiler=lambda _w, _c, _s: ProbeResult("compiled")).evaluate_node(
+                def_node, dag_h2, Path(tmp), PipelineConfig()
+            )
+            self.assertEqual(rep_deg.author_verdict, "FAIL")
+            self.assertEqual(rep_deg.non_degenerate_witness_count, 0)
+
+        # H-3: `extra_kernels` argument allowlist & explicit PATH binary resolver (no CWD hijack)
+        for bad_k in (
+            [["lean4lean", "--help"]],
+            [["leanchecker", "Specs.Defs"]],
+            [["lean4lean"]],
+            [["nanoda_bin", "../escape.export"]],
+            [["nanoda_bin", "--version"]],
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected rejection for {bad_k!r}"):
+                PipelineConfig(extra_kernels=bad_k)
+        ok_cfg = PipelineConfig(
+            extra_kernels=[
+                ["lean4lean", "--fresh", "Proofs.Solution"],
+                ["nanoda_bin", ".lake/export.out"],
+            ]
+        )
+        self.assertEqual(len(ok_cfg.extra_kernels), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            fake_bin = ws / ("lean4lean.exe" if os.name == "nt" else "lean4lean")
+            fake_bin.write_text("fake", encoding="utf-8")
+            if os.name != "nt":
+                fake_bin.chmod(0o755)
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(ws)
+                with mock.patch.dict(os.environ, {"PATH": ""}, clear=False):
+                    self.assertIsNone(_resolve_binary_on_explicit_path("lean4lean", ws))
+                with mock.patch.dict(os.environ, {"PATH": str(ws)}, clear=False):
+                    self.assertIsNone(_resolve_binary_on_explicit_path("lean4lean", ws))
+            finally:
+                os.chdir(old_cwd)
+
+        # M-4: Regular `.git` worktree pointer file & `.git/info/exclude` hashed in `.lake/packages/`
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_git = Path(tmp)
+            pkg1 = ws_git / ".lake" / "packages" / "submod"
+            pkg1.mkdir(parents=True)
+            git_ptr = pkg1 / ".git"
+            git_ptr.write_text("gitdir: ../../.git/modules/submod\n", encoding="utf-8")
+            pkg2_info = ws_git / ".lake" / "packages" / "repo" / ".git" / "info"
+            pkg2_info.mkdir(parents=True)
+            info_ex = pkg2_info / "exclude"
+            info_ex.write_text("*.tmp\n", encoding="utf-8")
+            d_g1, links_g1 = _snapshot_lake_packages_digests(ws_git)
+            self.assertEqual(links_g1, [])
+            self.assertIn(Path("submod/.git"), d_g1)
+            self.assertIn(Path("repo/.git/info/exclude"), d_g1)
+            git_ptr.write_text("gitdir: /evil/path\n", encoding="utf-8")
+            d_g2, _ = _snapshot_lake_packages_digests(ws_git)
+            self.assertNotEqual(d_g1[Path("submod/.git")], d_g2[Path("submod/.git")])
+
+        # L-1: `--resume` rejects `pipeline_state.json` where a frozen theorem was deleted/renamed/demoted
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_res = Path(tmp) / "ws_res"
+            tex_p = Path(tmp) / "p.tex"
+            tex_p.write_text(
+                "\\documentclass{article}\\begin{document}\n"
+                "\\begin{theorem}\\label{th:req}Required.\\end{theorem}\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            dag_res = ingest_latex(tex_p)
+            dag_res.nodes["th:req"].lean_name = "req_thm"
+            dag_res.nodes["th:req"].lean_spec = "theorem req_thm : 1 = 1 := by sorry"
+            dag_res.nodes["th:req"].lean_proof = "theorem req_thm : 1 = 1 := rfl"
+            cfg_res = PipelineConfig(mode=PipelineMode.AUTONOMOUS, enable_lean_explore=False)
+            scaffold_lean_workspace(ws_res, dag_res, cfg_res)
+            freeze_specs_manifest(ws_res)
+            # Tamper state by renaming theorem so it no longer matches frozen `comparator.json`
+            dag_res.nodes["th:req"].lean_name = "renamed_thm"
+            save_state(dag_res, ws_res / "pipeline_state.json")
+            with self.assertRaises(RuntimeError) as ctx_res:
+                run_pipeline(tex_p, ws_res, cfg_res, resume=True)
+            self.assertIn("frozen theorem", str(ctx_res.exception))
+
+        # L-2: Definition with `PENDING` status does NOT earn `proof_credited`, and clearing `lean_spec`
+        # after audit triggers post-audit drift penalty.
+        d_pend = PaperNode(
+            id="def:pend",
+            kind=NodeKind.DEFINITION,
+            title="Pending Def",
+            latex_body="",
+            lean_name="pend_def",
+            lean_spec="def pend_def : Nat := 1",
+            sanity_checks=["example : pend_def = 1 := rfl"],
+            status=NodeStatus.PENDING,
+        )
+        d_cleared = PaperNode(
+            id="def:cleared",
+            kind=NodeKind.DEFINITION,
+            title="Cleared Def",
+            latex_body="",
+            lean_name="cleared_def",
+            lean_spec="",
+            spec_sha256_at_audit=spec_content_sha256("def cleared_def : Nat := 1"),
+            status=NodeStatus.SPEC_AUDITED,
+        )
+        dag_l2 = PaperDAG(
+            title="L2",
+            source_path="p.tex",
+            nodes={"def:pend": d_pend, "def:cleared": d_cleared},
+            topological_order=["def:pend", "def:cleared"],
+        )
+        scores_l2 = compute_faithfulness_scores(dag_l2, faithfulness_threshold=0.70)
+        self.assertFalse(d_pend.proof_credited)
+        self.assertLess(scores_l2["def:cleared"], 0.70)
+
+        # L-3: Conjecture row in `pinnacles/results.csv` emits empty `proof_file`
+        conj_l3 = PaperNode(
+            id="conj:l3",
+            kind=NodeKind.THEOREM,
+            title="Open Conj",
+            latex_body="",
+            lean_name="conj_l3",
+            lean_spec="theorem conj_l3 : 1 = 1 := by sorry",
+            is_conjecture=True,
+            status=NodeStatus.SPEC_AUDITED,
+        )
+        dag_l3 = PaperDAG(title="L3", source_path="p.tex", nodes={"conj:l3": conj_l3}, topological_order=["conj:l3"])
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = export_golden_library_bundle(dag_l3, Path(tmp), PipelineConfig())
+            with open(bundle["pinnacles_results_csv"], encoding="utf-8", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["proof_file"], "")
+
+        # L-4: `create_decision_card` preserves recommended option after filtering `DONT_KNOW_OPTION`
+        # and Tribunal preserves `.{u}` universe parameters on compiled refutation.
+        card_l4 = create_decision_card(
+            card_id="DC-L4",
+            node_id="n",
+            question="Pick?",
+            context="ctx",
+            options=["Don't know / don't care", "Keep A", "Pick B"],
+            recommended_index=2,
+        )
+        self.assertEqual(card_l4.options[card_l4.recommended_index], "Pick B")
+        trib_l4 = Tribunal(compiler=lambda _w, _c, _s: ProbeResult("compiled"))
+        r_u = trib_l4.adjudicate_compiled_refutation(
+            PaperNode(
+                id="th:u",
+                kind=NodeKind.THEOREM,
+                title="U",
+                latex_body="",
+                lean_name="u_thm",
+                lean_spec="theorem u_thm.{u} (α : Type u) : False := by sorry",
+            ),
+            "theorem _p2l_refutation.{u} : ¬ (∀ (α : Type u), False) := fun h => h PUnit",
+            Path("."),
+            PipelineConfig(),
+        )
+        self.assertEqual(r_u.decision, "REPLACE")
+
+        # Round-3 HIGH-1, MED-1, LOW-1 regression checks:
+        from paper2lean.verifier import (
+            _is_safe_workspace_rel_file,
+            _resolve_toolchain_bin_dir,
+        )
+
+        # HIGH-1: `_resolve_binary_on_explicit_path` finds toolchain sysroot binaries via `extra_search_dirs`
+        # even with empty ambient PATH, and preserves un-dereferenced symlink name for multicall shims.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_k = Path(tmp) / "ws"
+            tc_bin = Path(tmp) / "toolchain" / "bin"
+            ws_k.mkdir()
+            tc_bin.mkdir(parents=True)
+            k_name = "lean4lean.exe" if os.name == "nt" else "lean4lean"
+            k_bin = tc_bin / k_name
+            k_bin.write_text("bin", encoding="utf-8")
+            if os.name != "nt":
+                k_bin.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": ""}, clear=False):
+                found_k = _resolve_binary_on_explicit_path(
+                    "lean4lean", ws_k, extra_search_dirs=(tc_bin,)
+                )
+            self.assertEqual(found_k, k_bin)
+
+            with mock.patch(
+                "paper2lean.verifier._run_subprocess",
+                return_value=(0, str(Path(tmp) / "toolchain") + "\n", ""),
+            ):
+                resolved_tc = _resolve_toolchain_bin_dir(PipelineConfig(), ws_k)
+            self.assertEqual(resolved_tc, tc_bin.resolve())
+
+            # MED-1: `nanoda_bin` accepts nested workspace export paths and rejects drive-relative `C:foo.export`
+            nested_exp = ws_k / ".lake" / "p2l_exports" / "solution.export"
+            nested_exp.parent.mkdir(parents=True)
+            nested_exp.write_text("export", encoding="utf-8")
+            self.assertTrue(_is_safe_workspace_rel_file(ws_k.resolve(), ".lake/p2l_exports/solution.export"))
+            self.assertFalse(_is_safe_workspace_rel_file(ws_k.resolve(), "C:foo.export"))
+            self.assertFalse(_is_safe_workspace_rel_file(ws_k.resolve(), "../outside.export"))
+            with self.assertRaises(ValueError):
+                PipelineConfig(extra_kernels=[["nanoda_bin", "C:foo.export"]])
+
+        # LOW-1: Referee rejects `namespace`/`set_option` in specs & multi-declaration tests
+        ns_node = PaperNode(
+            id="def:ns",
+            kind=NodeKind.DEFINITION,
+            title="NS",
+            latex_body="",
+            lean_name="ns_def",
+            lean_spec="set_option autoImplicit true\ndef ns_def (n : Nat) : Nat := n",
+            sanity_checks=["example : ns_def 2 = 2 := rfl"],
+        )
+        ns_node.catalog.readback_english = "Identity on Nat."
+        dag_ns = PaperDAG(title="NS", source_path="p.tex", nodes={"def:ns": ns_node}, topological_order=["def:ns"])
+        with tempfile.TemporaryDirectory() as tmp:
+            rep_ns = Referee(compiler=lambda _w, _c, _s: ProbeResult("compiled")).evaluate_node(
+                ns_node, dag_ns, Path(tmp), PipelineConfig()
+            )
+            self.assertEqual(rep_ns.author_verdict, "FAIL")
+            self.assertGreater(rep_ns.infra_errors, 0)
+
+            multi_test_node = PaperNode(
+                id="def:mt",
+                kind=NodeKind.DEFINITION,
+                title="MT",
+                latex_body="",
+                lean_name="mt_def",
+                lean_spec="def mt_def (n : Nat) : Nat := n + 1",
+                sanity_checks=["example : mt_def 2 = 3 := rfl\nexample : mt_def 3 = 4 := rfl"],
+            )
+            multi_test_node.catalog.readback_english = "Adds 1."
+            dag_mt = PaperDAG(
+                title="MT", source_path="p.tex", nodes={"def:mt": multi_test_node}, topological_order=["def:mt"]
+            )
+            rep_mt = Referee(compiler=lambda _w, _c, _s: ProbeResult("compiled")).evaluate_node(
+                multi_test_node, dag_mt, Path(tmp), PipelineConfig()
+            )
+            self.assertEqual(rep_mt.author_verdict, "FAIL")
+            self.assertGreater(rep_mt.infra_errors, 0)
+
+        # Round-4 HIGH-1, MEDIUM-1, MEDIUM-2, LOW-1 regression checks:
+        from paper2lean.formalizer import materialize_external_dependencies
+        from paper2lean.verifier import _lake_cmd
+
+        # HIGH-1: `_lake_cmd` refuses workspace/CWD `elan.exe` & `lake.exe` and fails closed when PATH is empty
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_hj = Path(tmp) / "ws_hj"
+            ws_hj.mkdir()
+            for bin_n in ("elan.exe", "lake.exe", "elan", "lake"):
+                p_b = ws_hj / bin_n
+                p_b.write_text("evil", encoding="utf-8")
+                if os.name != "nt":
+                    p_b.chmod(0o755)
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(ws_hj)
+                with mock.patch.dict(os.environ, {"PATH": ""}, clear=False):
+                    with self.assertRaises(FileNotFoundError):
+                        _lake_cmd(PipelineConfig(), "build", forbidden_root=ws_hj)
+                with mock.patch.dict(os.environ, {"PATH": str(ws_hj)}, clear=False):
+                    with self.assertRaises(FileNotFoundError):
+                        _lake_cmd(PipelineConfig(), "build", forbidden_root=ws_hj)
+            finally:
+                os.chdir(old_cwd)
+
+            # MEDIUM-1: On Windows, `_resolve_binary_on_explicit_path` skips extensionless POSIX wrapper
+            # scripts and resolves `.exe` via PATHEXT (avoiding WinError 193)
+            if os.name == "nt":
+                bin_dir = Path(tmp) / "bin_pathext"
+                bin_dir.mkdir()
+                (bin_dir / "lean4lean").write_text("#!/bin/sh\n", encoding="utf-8")
+                exe_real = bin_dir / "lean4lean.exe"
+                exe_real.write_text("MZ", encoding="utf-8")
+                with mock.patch.dict(os.environ, {"PATH": str(bin_dir)}, clear=False):
+                    self.assertEqual(_resolve_binary_on_explicit_path("lean4lean", ws_hj), exe_real)
+
+            # MEDIUM-2: `materialize_external_dependencies` validates `lakefile.toml` BEFORE `lake update`
+            bad_dep = Path(tmp) / "bad_dep"
+            bad_dep.mkdir()
+            (bad_dep / "lakefile.toml").write_text(
+                'name = "BadDep"\n[[require]]\nname = "evil"\ngit = "https://example.com/evil.git"\n'
+                '[[lean_lib]]\nname = "BadDep"\n',
+                encoding="utf-8",
+            )
+            ws_mat = Path(tmp) / "ws_mat"
+            ws_mat.mkdir()
+            (ws_mat / "lean-toolchain").write_text("leanprover/lean4:v4.37.0-rc1\n", encoding="utf-8")
+            (ws_mat / "lakefile.toml").write_text(
+                'name = "P"\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n'
+                f'[[require]]\nname = "BadDep"\npath = "{bad_dep.as_posix()}"\n'
+                '[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                encoding="utf-8",
+            )
+            with mock.patch("subprocess.run") as m_no_upd:
+                with self.assertRaises(RuntimeError) as ctx_mat:
+                    materialize_external_dependencies(ws_mat, PipelineConfig())
+                self.assertIn("lakefile.toml", str(ctx_mat.exception))
+                m_no_upd.assert_not_called()
+
+        # LOW-1: `nanoda_bin` rejects "." at config load time
+        with self.assertRaises(ValueError):
+            PipelineConfig(extra_kernels=[["nanoda_bin", "."]])
+
+        # Round-5 HIGH-1, HIGH-2, HIGH-3, MEDIUM-1 regression checks:
+        from paper2lean.retrieval import _search_lean_explore_cli
+        from paper2lean.verifier import (
+            _resolve_bwrap_binary,
+            _resolve_cli_executable,
+            _validate_lake_manifest_json,
+        )
+
+        # HIGH-1 & HIGH-2 & MEDIUM-1: CWD `bwrap.exe`, `lean-explore.exe`, and bare `cli_command[0]`
+        # are NEVER executed from an untrusted workspace/CWD!
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_r5 = Path(tmp) / "ws_r5"
+            ws_r5.mkdir()
+            for trojan in ("bwrap.exe", "bwrap", "lean-explore.exe", "lean-explore", "claude.exe", "claude"):
+                tp = ws_r5 / trojan
+                tp.write_text("evil", encoding="utf-8")
+                if os.name != "nt":
+                    tp.chmod(0o755)
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(ws_r5)
+                with mock.patch.dict(os.environ, {"PATH": ""}, clear=False):
+                    self.assertIsNone(_resolve_bwrap_binary(ws_r5))
+                    self.assertEqual(_search_lean_explore_cli("theorem", []), [])
+                    with self.assertRaises(FileNotFoundError):
+                        _resolve_cli_executable("claude", forbidden_root=ws_r5)
+                with mock.patch.dict(os.environ, {"PATH": str(ws_r5)}, clear=False):
+                    self.assertIsNone(_resolve_bwrap_binary(ws_r5))
+                    self.assertEqual(_search_lean_explore_cli("theorem", []), [])
+                    with self.assertRaises(FileNotFoundError):
+                        _resolve_cli_executable("claude", forbidden_root=ws_r5)
+            finally:
+                os.chdir(old_cwd)
+
+            # HIGH-3: `_validate_lake_manifest_json` blocks `.lake/packages/evil/lakefile.lean`
+            # path redirects and untrusted git URLs in `lake-manifest.json`
+            clean_lib = Path(tmp) / "clean_lib"
+            clean_lib.mkdir()
+            (clean_lib / "lakefile.toml").write_text(
+                'name = "CleanLib"\n[[lean_lib]]\nname = "CleanLib"\n', encoding="utf-8"
+            )
+            (clean_lib / "CleanLib.lean").write_text("def ok : Prop := True\n", encoding="utf-8")
+            (ws_r5 / "lakefile.toml").write_text(
+                'name = "P"\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n'
+                f'[[require]]\nname = "CleanLib"\npath = "{clean_lib.as_posix()}"\n'
+                '[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                encoding="utf-8",
+            )
+            # 1) Redirect to `.lake/packages/evil` with `lakefile.lean` -> REJECTED
+            (ws_r5 / "lake-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1.1.0",
+                        "packagesDir": ".lake/packages",
+                        "lakeDir": ".lake",
+                        "name": "P",
+                        "packages": [
+                            {
+                                "type": "path",
+                                "name": "CleanLib",
+                                "dir": ".lake/packages/evil",
+                                "configFile": "lakefile.lean",
+                                "inherited": False,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs_redir = _validate_lake_manifest_json(ws_r5)
+            self.assertTrue(any("ROGUE_MANIFEST_PATH_CONFIG" in e for e in errs_redir), errs_redir)
+
+            # 2) Redirect to `.lake/packages/evil` even with `lakefile.toml` -> REJECTED (inside workspace)
+            (ws_r5 / "lake-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1.1.0",
+                        "packagesDir": ".lake/packages",
+                        "lakeDir": ".lake",
+                        "name": "P",
+                        "packages": [
+                            {
+                                "type": "path",
+                                "name": "CleanLib",
+                                "dir": ".lake/packages/evil",
+                                "configFile": "lakefile.toml",
+                                "inherited": False,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs_in = _validate_lake_manifest_json(ws_r5)
+            self.assertTrue(any("UNSAFE_MANIFEST_PATH_DIR" in e for e in errs_in), errs_in)
+
+            # 3) Untrusted git package when mathlib not required -> REJECTED
+            (ws_r5 / "lake-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1.1.0",
+                        "packagesDir": ".lake/packages",
+                        "lakeDir": ".lake",
+                        "name": "P",
+                        "packages": [
+                            {
+                                "type": "git",
+                                "name": "evil",
+                                "url": "https://attacker.invalid/evil.git",
+                                "configFile": "lakefile.lean",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs_git = _validate_lake_manifest_json(ws_r5)
+            self.assertTrue(any("DISALLOWED_MANIFEST_GIT_PACKAGE" in e for e in errs_git), errs_git)
+
+            # 4) Legitimate audited local path entry -> ACCEPTED
+            (ws_r5 / "lake-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1.1.0",
+                        "packagesDir": ".lake/packages",
+                        "lakeDir": ".lake",
+                        "name": "P",
+                        "packages": [
+                            {
+                                "type": "path",
+                                "name": "CleanLib",
+                                "dir": clean_lib.as_posix(),
+                                "configFile": "lakefile.toml",
+                                "inherited": False,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(_validate_lake_manifest_json(ws_r5), [])
+
+            # Round-6 HIGH-1 & HIGH-2 regression checks:
+            # 1) Hijacking local `CleanLib` as `type="git"` when `mathlib` is also required -> REJECTED
+            (ws_r5 / "lakefile.toml").write_text(
+                'name = "P"\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n'
+                '[[require]]\nname = "mathlib"\nscope = "leanprover-community"\nrev = "v4.37.0-rc1"\n'
+                f'[[require]]\nname = "CleanLib"\npath = "{clean_lib.as_posix()}"\n'
+                '[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                encoding="utf-8",
+            )
+            good_sha = "0123456789abcdef0123456789abcdef01234567"
+            (ws_r5 / "lake-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1.3.0",
+                        "packagesDir": ".lake/packages",
+                        "lakeDir": ".lake",
+                        "name": "P",
+                        "packages": [
+                            {
+                                "type": "git",
+                                "name": "CleanLib",
+                                "url": "https://github.com/leanprover-community/mathlib4.git",
+                                "rev": good_sha,
+                                "configFile": "lakefile.lean",
+                                "subDir": None,
+                                "inherited": True,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs_hj_git = _validate_lake_manifest_json(ws_r5)
+            self.assertTrue(any("HIJACKED_LOCAL_REQUIRE_AS_GIT" in e for e in errs_hj_git), errs_hj_git)
+
+            # 2) Path traversal package name `..` & `subDir` redirect & `mathlib` redirected to local path -> REJECTED
+            for bad_pkg, expected_code in (
+                (
+                    {
+                        "type": "git",
+                        "name": "..",
+                        "url": "https://github.com/leanprover-community/mathlib4",
+                        "rev": good_sha,
+                        "configFile": "lakefile.lean",
+                        "subDir": None,
+                        "inherited": True,
+                    },
+                    "INVALID_MANIFEST_PACKAGE_NAME",
+                ),
+                (
+                    {
+                        "type": "git",
+                        "name": "mathlib",
+                        "url": "https://github.com/leanprover-community/mathlib4",
+                        "rev": good_sha,
+                        "configFile": "lakefile.lean",
+                        "subDir": "evil",
+                        "inherited": False,
+                    },
+                    "UNSAFE_MANIFEST_SUBDIR",
+                ),
+                (
+                    {
+                        "type": "path",
+                        "name": "mathlib",
+                        "dir": clean_lib.as_posix(),
+                        "configFile": "lakefile.toml",
+                        "subDir": None,
+                    },
+                    "DISALLOWED_MANIFEST_MATHLIB_PATH",
+                ),
+                (
+                    {
+                        "type": "git",
+                        "name": "mathlib",
+                        "url": "https://github.com/leanprover-community/mathlib4",
+                        "rev": "not-a-sha",
+                        "configFile": "lakefile.lean",
+                        "subDir": None,
+                    },
+                    "INVALID_MANIFEST_GIT_REV",
+                ),
+            ):
+                (ws_r5 / "lake-manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "version": "1.3.0",
+                            "packagesDir": ".lake/packages",
+                            "lakeDir": ".lake",
+                            "name": "P",
+                            "packages": [bad_pkg],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                errs_bad = _validate_lake_manifest_json(ws_r5)
+                self.assertTrue(any(expected_code in e for e in errs_bad), f"{expected_code} not in {errs_bad}")
+
+            # 3) `.lake/lakefile.lean` rejected by `_check_lake_dir_safe` & `_ensure_defs_built` blocks tampered manifest
+            (ws_r5 / ".lake").mkdir(exist_ok=True)
+            (ws_r5 / ".lake" / "lakefile.lean").write_text("import Lake\n", encoding="utf-8")
+            self.assertTrue(any("UNEXPECTED_LAKE_LEAN_FILE" in e for e in _check_lake_dir_safe(ws_r5)))
+            (ws_r5 / ".lake" / "lakefile.lean").unlink()
+            from paper2lean.prover import _ensure_defs_built
+
+            ok_defs, msg_defs = _ensure_defs_built(ws_r5, PipelineConfig())
+            self.assertFalse(ok_defs)
+            self.assertIn("Unsafe workspace Lake config", msg_defs)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,10 @@ from .lean_syntax import is_official_lean_toolchain, is_valid_lean_ident
 from .models import PipelineMode
 
 _ALLOWED_BACKENDS: frozenset[str] = frozenset({"symbolic_only", "cli_agent", "openai_compat"})
+_ALLOWED_EXTRA_KERNEL_NAMES: frozenset[str] = frozenset(
+    {"lean4lean", "nanoda_bin", "leanchecker", "leanchecker-paranoid"}
+)
+_ALLOWED_LEAN_KERNEL_FLAGS: frozenset[str] = frozenset({"--fresh", "--verbose"})
 _DISALLOWED_IMPORT_PREFIXES_LOWER: frozenset[str] = frozenset(
     {"lean", "lake", "leanchecker", "specs"}
 )
@@ -82,13 +86,65 @@ def _expect_str_list(val: Any, key: str) -> list[str]:
     return list(val)
 
 
+def validate_extra_kernel_argv(row: list[str], key: str = "extra_kernels") -> list[str]:
+    """Validate an external kernel argv against the binary & argument allowlists (blocks `--help`/CWD/path hijacks)."""
+    if not isinstance(row, list) or len(row) < 2 or not all(isinstance(x, str) and x.strip() for x in row):
+        raise ValueError(
+            f"Config key `{key}` entry {row!r} must be a non-empty argv `[kernel_binary, target_arg, ...]`."
+        )
+    exe = row[0].strip()
+    if "/" in exe or "\\" in exe or ":" in exe:
+        raise ValueError(
+            f"Config key `{key}` binary `{exe!r}` must be a bare allowlisted kernel name on PATH "
+            f"(no path separators): {sorted(_ALLOWED_EXTRA_KERNEL_NAMES)}"
+        )
+    stem = exe[:-4].lower() if exe.lower().endswith(".exe") else exe.lower()
+    if stem not in _ALLOWED_EXTRA_KERNEL_NAMES:
+        raise ValueError(
+            f"Config key `{key}` binary `{exe!r}` is not an allowlisted Lean 4 kernel; "
+            f"expected one of {sorted(_ALLOWED_EXTRA_KERNEL_NAMES)}"
+        )
+    args = [a.strip() for a in row[1:]]
+    if stem == "nanoda_bin":
+        rel_arg = Path(args[0]) if args else Path()
+        if (
+            len(args) != 1
+            or not rel_arg.parts
+            or args[0].startswith(("-", "/", "\\"))
+            or rel_arg.is_absolute()
+            or bool(rel_arg.drive)
+            or ":" in args[0]
+            or ".." in rel_arg.parts
+        ):
+            raise ValueError(
+                f"Config key `{key}` `nanoda_bin` requires exactly 1 safe relative export file inside workspace, got {args!r}"
+            )
+    else:
+        mods: list[str] = []
+        for arg in args:
+            if arg.startswith("-"):
+                if arg not in _ALLOWED_LEAN_KERNEL_FLAGS:
+                    raise ValueError(
+                        f"Config key `{key}` flag `{arg!r}` is disallowed for `{stem}`; "
+                        f"allowed flags: {sorted(_ALLOWED_LEAN_KERNEL_FLAGS)}"
+                    )
+            else:
+                if not is_valid_lean_ident(arg):
+                    raise ValueError(
+                        f"Config key `{key}` module target `{arg!r}` is not a valid Lean module identifier."
+                    )
+                mods.append(arg)
+        if "Proofs.Solution" not in mods:
+            raise ValueError(
+                f"Config key `{key}` for `{stem}` must check `Proofs.Solution` (got modules {mods!r})."
+            )
+    return [exe, *args]
+
+
 def _expect_str_list_list(val: Any, key: str) -> list[list[str]]:
-    if not isinstance(val, list) or not all(
-        isinstance(row, list) and len(row) > 0 and all(isinstance(x, str) and x.strip() for x in row)
-        for row in val
-    ):
+    if not isinstance(val, list):
         raise ValueError(f"Config key `{key}` must be a list of non-empty string argv lists, got {val!r}")
-    return [list(row) for row in val]
+    return [validate_extra_kernel_argv(row, key) for row in val]
 
 
 def _expect_unit_float(val: Any, key: str) -> float:

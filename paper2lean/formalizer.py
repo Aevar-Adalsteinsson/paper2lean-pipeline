@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -31,7 +30,40 @@ from .lean_syntax import (
 )
 from .models import NodeKind, NodeStatus, PaperDAG, PaperNode
 
-_SAFE_TOML_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _exec_subprocess(
+    cmd: list[str],
+    cwd: Path,
+    timeout: int,
+    stdin_text: str | None = None,
+) -> tuple[int, str, str]:
+    """Run via `_run_subprocess` (process-tree cleanup), preserving `mock.patch('subprocess.run')`."""
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=cwd,
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+            return proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired:
+            return 124, "", f"Command timed out after {timeout}s"
+        except OSError as exc:
+            return 127, "", f"Failed to execute command: {exc}"
+    from .verifier import _run_subprocess
+
+    return _run_subprocess(cmd, cwd, timeout=timeout, stdin_text=stdin_text)
+
+
+_SAFE_TOML_TOKEN_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 _DISALLOWED_AUTO_IMPORTS_LOWER: frozenset[str] = frozenset({"lean", "lake", "leanchecker", "specs"})
 _EQUIV_DISALLOWED_CMD_RE = re.compile(
     r"(?:(?<!\.)\b(?:notation|notation3|prefix|infix|infixl|infixr|postfix|declare_syntax_cat|"
@@ -82,7 +114,7 @@ ALLOWED_SPECS_CHILDREN: frozenset[str] = frozenset({"Defs.lean", "Challenge.lean
 
 
 def _validate_toml_token(value: str, label: str) -> str:
-    if not _SAFE_TOML_TOKEN_RE.match(value):
+    if not _SAFE_TOML_TOKEN_RE.match(value) or ".." in value or value in {".", ".."}:
         raise ValueError(f"Unsafe {label} value for lakefile.toml: {value!r}")
     return value
 
@@ -190,14 +222,6 @@ def verify_workspace_toolchain_file(project_dir: Path) -> str | None:
     return None
 
 
-def _lake_cmd(config: PipelineConfig, *args: str) -> list[str]:
-    if not is_official_lean_toolchain(config.lean_toolchain):
-        raise ValueError(f"Refusing non-official lean_toolchain: {config.lean_toolchain!r}")
-    if shutil.which("elan"):
-        return ["elan", "run", config.lean_toolchain, "lake", *args]
-    return ["lake", *args]
-
-
 def unfreeze_specs(project_dir: Path, manifest_path: Path | None = None) -> None:
     """Restore write permissions on frozen spec files & manifest before authorized regeneration."""
     for rel in FROZEN_SPEC_FILES:
@@ -285,65 +309,101 @@ def has_external_lake_dependencies(project_dir: Path, config: PipelineConfig) ->
 
 def materialize_external_dependencies(project_dir: Path, config: PipelineConfig) -> None:
     """Run `lake update` (& Mathlib cache fetch if enabled) so `lake-manifest.json` & `.olean`s are ready."""
+    from .verifier import (
+        _check_lake_dir_safe,
+        _lake_cmd,
+        _validate_lake_manifest_json,
+        _validate_lakefile_toml,
+    )
+
     if not has_external_lake_dependencies(project_dir, config):
         return
+    project_dir = project_dir.resolve()
     if (project_dir / "lakefile.lean").exists() or is_symlink_or_junction(project_dir / "lakefile.lean"):
         raise RuntimeError("ROGUE_LAKEFILE_LEAN: refusing `lake update` while `lakefile.lean` exists.")
     tc_err = verify_workspace_toolchain_file(project_dir)
     if tc_err:
         raise RuntimeError(tc_err)
+    lf_errs = _validate_lakefile_toml(project_dir)
+    if lf_errs:
+        raise RuntimeError(
+            f"Unsafe `lakefile.toml` before materialization: {'; '.join(lf_errs[:4])}"
+        )
+    if (project_dir / "lake-manifest.json").exists() or is_symlink_or_junction(
+        project_dir / "lake-manifest.json"
+    ):
+        mf_errs = _validate_lake_manifest_json(project_dir)
+        if mf_errs:
+            raise RuntimeError(
+                f"Unsafe `lake-manifest.json` before materialization: {'; '.join(mf_errs[:4])}"
+            )
+    lake_viols = _check_lake_dir_safe(project_dir)
+    if lake_viols:
+        raise RuntimeError(f"Unsafe `.lake` directory before materialization: {'; '.join(lake_viols)}")
     unfreeze_specs(project_dir)
 
-    mathlib_dir = project_dir / ".lake" / "packages" / "mathlib"
+    pkgs_dir = project_dir / ".lake" / "packages"
+    mathlib_dir = pkgs_dir / "mathlib"
+    if is_reparse_or_escape(mathlib_dir, pkgs_dir):
+        raise RuntimeError("FORBIDDEN_SYMLINK: `.lake/packages/mathlib` must not be a symlink/junction.")
     needs_update = not (project_dir / "lake-manifest.json").exists() or (
         config.use_mathlib and not mathlib_dir.exists()
     )
+    allow_mock = subprocess.run is not _ORIG_SUBPROCESS_RUN
     if needs_update:
         upd_timeout = 900 if config.use_mathlib else 300
         try:
-            upd = subprocess.run(
-                _lake_cmd(config, "update"),
-                cwd=project_dir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=upd_timeout,
-                check=False,
+            upd_cmd = _lake_cmd(
+                config, "update", forbidden_root=project_dir, allow_mock_fallback=allow_mock
             )
-        except subprocess.TimeoutExpired as exc:
+        except FileNotFoundError as exc:
+            raise RuntimeError(str(exc)) from exc
+        upd_rc, upd_out, upd_err = _exec_subprocess(upd_cmd, project_dir, timeout=upd_timeout)
+        if upd_rc == 124:
             raise RuntimeError(
                 f"lake update timed out after {upd_timeout}s while materializing dependencies."
-            ) from exc
-        if upd.returncode != 0:
-            raise RuntimeError(
-                f"lake update failed for workspace dependencies: {(upd.stderr or upd.stdout).strip()[:600]}"
             )
+        if upd_rc != 0:
+            raise RuntimeError(
+                f"lake update failed for workspace dependencies: {(upd_err or upd_out).strip()[:600]}"
+            )
+        if (project_dir / "lake-manifest.json").exists() or is_symlink_or_junction(
+            project_dir / "lake-manifest.json"
+        ):
+            post_mf_errs = _validate_lake_manifest_json(project_dir)
+            if post_mf_errs:
+                raise RuntimeError(
+                    f"Unsafe `lake-manifest.json` generated by `lake update`: {'; '.join(post_mf_errs[:4])}"
+                )
 
-    # Independently verify Mathlib prebuilt `.olean` cache is unpacked (recovers cleanly if an
-    # earlier `lake update` wrote `lake-manifest.json` before finishing cache decompression).
-    mathlib_olean = mathlib_dir / ".lake" / "build" / "lib" / "lean" / "Mathlib.olean"
-    if config.use_mathlib and not mathlib_olean.exists():
-        try:
-            cache_proc = subprocess.run(
-                _lake_cmd(config, "exe", "cache", "get"),
-                cwd=project_dir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=900,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(
-                "lake exe cache get timed out after 900s while fetching Mathlib prebuilt cache."
-            ) from exc
-        if cache_proc.returncode != 0 and not mathlib_olean.exists():
-            raise RuntimeError(
-                f"lake exe cache get failed (rc={cache_proc.returncode}): "
-                f"{(cache_proc.stderr or cache_proc.stdout).strip()[:600]}"
-            )
+    # Independently verify required Mathlib prebuilt `.olean` cache is unpacked (checking targeted
+    # module `.olean`s when `mathlib_imports` is set, or umbrella `Mathlib.olean` otherwise).
+    if config.use_mathlib:
+        olean_root = mathlib_dir / ".lake" / "build" / "lib" / "lean"
+        target_mods = [m.strip() for m in config.mathlib_imports if m.strip()] or ["Mathlib"]
+        required_oleans = [olean_root.joinpath(*mod.split(".")).with_suffix(".olean") for mod in target_mods]
+        if any(not p.exists() for p in required_oleans):
+            try:
+                cache_cmd = _lake_cmd(
+                    config,
+                    "exe",
+                    "cache",
+                    "get",
+                    forbidden_root=project_dir,
+                    allow_mock_fallback=allow_mock,
+                )
+            except FileNotFoundError as exc:
+                raise RuntimeError(str(exc)) from exc
+            cache_rc, cache_out, cache_err = _exec_subprocess(cache_cmd, project_dir, timeout=900)
+            if cache_rc == 124:
+                raise RuntimeError(
+                    "lake exe cache get timed out after 900s while fetching Mathlib prebuilt cache."
+                )
+            if cache_rc != 0 and any(not p.exists() for p in required_oleans):
+                raise RuntimeError(
+                    f"lake exe cache get failed (rc={cache_rc}): "
+                    f"{(cache_err or cache_out).strip()[:600]}"
+                )
 
 
 def materialize_mathlib_dependencies(project_dir: Path, config: PipelineConfig) -> None:
@@ -586,7 +646,7 @@ def write_solution_only(project_dir: Path, dag: PaperDAG) -> Path:
     ]
     for nid in dag.topological_order:
         node = dag.nodes[nid]
-        if node.kind in {NodeKind.ASSUMPTION, NodeKind.DEFINITION}:
+        if node.kind in {NodeKind.ASSUMPTION, NodeKind.DEFINITION} or node.is_conjecture:
             continue
         spec = _default_stub_spec(node)
         title_safe = sanitize_lean_comment_text(node.title)
@@ -628,7 +688,12 @@ def _resolve_mathlib_imports(dag: PaperDAG | None, config: PipelineConfig) -> li
     if dag is not None:
         for nid in dag.topological_order:
             node = dag.nodes[nid]
-            for hit in (*node.imported_from, *node.library_hits):
+            accepted_hits = [
+                *node.imported_from,
+                *node.concept_groundings,
+                *(h for h in node.library_hits if h.score >= 0.75),
+            ]
+            for hit in accepted_hits:
                 if not hit.axioms_clean:
                     continue
                 mod = hit.module_name.strip()
@@ -705,8 +770,13 @@ def write_specs_and_solution(
                 sanity_lines.append(rewritten)
                 sanity_lines.append("")
         else:
-            theorem_names.append(node.lean_name)
-            challenge_lines.append(header)
+            if not node.is_conjecture:
+                theorem_names.append(node.lean_name)
+                challenge_lines.append(header)
+            else:
+                challenge_lines.append(
+                    f"{header} [OPEN CONJECTURE — stated only, excluded from Proofs/Solution.lean]"
+                )
             for hit in node.library_hits:
                 if hit.axioms_clean:
                     challenge_lines.append(
@@ -883,25 +953,27 @@ class CLIAgentFormalizerBackend(FormalizerBackend):
                     ) as tf:
                         tf.write(prompt)
                         tmp_path = Path(tf.name)
+                from .verifier import _resolve_cli_executable
+
                 cmd = [
                     arg.replace("{prompt_file}", str(tmp_path or "")).replace(
                         "{prompt}", str(tmp_path or "")
                     )
                     for arg in config.cli_command
                 ]
+                cmd[0] = _resolve_cli_executable(
+                    cmd[0],
+                    forbidden_root=Path.cwd(),
+                    allow_mock_fallback=(subprocess.run is not _ORIG_SUBPROCESS_RUN),
+                )
                 with tempfile.TemporaryDirectory(prefix="p2l_form_cwd_") as scratch_cwd:
-                    proc = subprocess.run(
+                    rc, stdout_str, stderr_str = _exec_subprocess(
                         cmd,
-                        cwd=scratch_cwd,
-                        input=None if uses_file_arg else prompt,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
+                        Path(scratch_cwd),
                         timeout=180,
-                        check=False,
+                        stdin_text=None if uses_file_arg else prompt,
                     )
-            except (subprocess.TimeoutExpired, OSError) as exc:
+            except OSError as exc:
                 last_err = f"CLI formalizer invocation failed: {exc}"
                 continue
             finally:
@@ -911,11 +983,14 @@ class CLIAgentFormalizerBackend(FormalizerBackend):
                     except OSError:
                         pass
 
-            if proc.returncode != 0:
-                last_err = f"CLI exited rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[:400]}"
+            if rc in {124, 127}:
+                last_err = f"CLI formalizer invocation failed: {stderr_str}"
+                continue
+            if rc != 0:
+                last_err = f"CLI exited rc={rc}: {(stderr_str or stdout_str).strip()[:400]}"
                 continue
 
-            spec, checks = _parse_formalizer_response(proc.stdout)
+            spec, checks = _parse_formalizer_response(stdout_str)
             if not spec:
                 last_err = "Response contained no JSON `lean_spec` or ```lean``` block."
                 continue
@@ -1040,9 +1115,14 @@ class OpenAICompatFormalizerBackend(FormalizerBackend):
         return False, "", [], f"openai_compat formalizer exhausted turns: {last_err[:400]}"
 
 
-def build_formalizer_backend(config: PipelineConfig) -> FormalizerBackend | None:
+def build_formalizer_backend(
+    config: PipelineConfig,
+    for_refactor: bool = False,
+) -> FormalizerBackend | None:
     """Return a built-in autoformalizer backend matching `config.prover_backend`, or None."""
-    if not config.autoformalize:
+    if not for_refactor and not config.autoformalize:
+        return None
+    if for_refactor and not config.enable_spec_refactor:
         return None
     if config.prover_backend == "cli_agent":
         return CLIAgentFormalizerBackend()
@@ -1128,20 +1208,21 @@ def verify_spec_equivalence(
 ) -> tuple[bool, str]:
     """Verify in a temporary (sandboxed when `require_sandbox=true`) Lean 4 probe that `new_spec`
     is provably equivalent to `old_spec`. Audits all input specs before invoking `lake lean`."""
-    from .verifier import _check_lake_dir_safe, _maybe_sandbox_cmd, audit_lean_source_text
+    from .verifier import (
+        _lake_cmd,
+        _maybe_sandbox_cmd,
+        _resolve_bwrap_binary,
+        _validate_workspace_lake_config,
+        audit_lean_source_text,
+    )
 
     project_dir = project_dir.resolve()
-    has_bwrap = shutil.which(os.environ.get("COMPARATOR_BWRAP", "bwrap")) is not None
+    has_bwrap = _resolve_bwrap_binary(project_dir) is not None
     if config.require_sandbox and not has_bwrap:
         return False, "require_sandbox=true but Linux `bwrap` is unavailable for equivalence probe."
-    lake_viols = _check_lake_dir_safe(project_dir)
-    if lake_viols:
-        return False, "Unsafe `.lake` directory before equivalence probe: " + "; ".join(lake_viols)
-    if (project_dir / "lakefile.lean").exists() or is_symlink_or_junction(project_dir / "lakefile.lean"):
-        return False, "ROGUE_LAKEFILE_LEAN: refusing equivalence probe while `lakefile.lean` exists."
-    tc_err = verify_workspace_toolchain_file(project_dir)
-    if tc_err:
-        return False, tc_err
+    cfg_errs = _validate_workspace_lake_config(project_dir)
+    if cfg_errs:
+        return False, "Unsafe workspace Lake config before equivalence probe: " + "; ".join(cfg_errs[:4])
 
     # Fail-closed static security, single-declaration & notation/scope audit BEFORE `lake lean`
     pre_violations: list[str] = []
@@ -1251,24 +1332,21 @@ def verify_spec_equivalence(
     try:
         eff_timeout = max(timeout_s, 120) if config.use_mathlib else timeout_s
         cmd = _maybe_sandbox_cmd(
-            _lake_cmd(config, "lean", str(tmp_path.relative_to(project_dir))),
+            _lake_cmd(
+                config,
+                "lean",
+                str(tmp_path.relative_to(project_dir)),
+                forbidden_root=project_dir,
+                allow_mock_fallback=(subprocess.run is not _ORIG_SUBPROCESS_RUN),
+            ),
             project_dir,
             use_bwrap=(has_bwrap and config.require_sandbox),
         )
-        proc = subprocess.run(
-            cmd,
-            cwd=project_dir,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=eff_timeout,
-            check=False,
-        )
-        if proc.returncode == 0:
+        rc, stdout_str, stderr_str = _exec_subprocess(cmd, project_dir, timeout=eff_timeout)
+        if rc == 0:
             if not u_bind:
-                old_mono = bool(re.search(rf"^@?{old_alias}\s*:", proc.stdout, flags=re.MULTILINE))
-                new_mono = bool(re.search(rf"^@?{new_alias}\s*:", proc.stdout, flags=re.MULTILINE))
+                old_mono = bool(re.search(rf"^@?{old_alias}\s*:", stdout_str, flags=re.MULTILINE))
+                new_mono = bool(re.search(rf"^@?{new_alias}\s*:", stdout_str, flags=re.MULTILINE))
                 if not (old_mono and new_mono):
                     return (
                         False,
@@ -1276,7 +1354,7 @@ def verify_spec_equivalence(
                         "refusing equivalence refactor without explicit `.{u, ...}` parameters.",
                     )
             return True, "Equivalence verified by Lean 4."
-        return False, (proc.stdout + "\n" + proc.stderr).strip()[:400]
+        return False, (stdout_str + "\n" + stderr_str).strip()[:400]
     except (subprocess.TimeoutExpired, OSError) as exc:
         return False, f"Equivalence probe failed: {exc}"
     finally:
@@ -1310,7 +1388,7 @@ def refactor_specs_dag(
     active = (
         backend
         if backend is not None
-        else (build_formalizer_backend(config) if config.enable_spec_refactor else None)
+        else (build_formalizer_backend(config, for_refactor=True) if config.enable_spec_refactor else None)
     )
 
     from .semantic_audit import lint_node_spec

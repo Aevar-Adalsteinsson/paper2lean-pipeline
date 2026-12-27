@@ -25,9 +25,13 @@ ENV_TO_KIND: dict[str, NodeKind] = {
     "prop": NodeKind.PROPOSITION,
     "theorem": NodeKind.THEOREM,
     "thm": NodeKind.THEOREM,
+    "conjecture": NodeKind.THEOREM,
+    "conj": NodeKind.THEOREM,
     "corollary": NodeKind.COROLLARY,
     "cor": NodeKind.COROLLARY,
 }
+
+_CONJECTURE_ENV_NAMES: frozenset[str] = frozenset({"conjecture", "conj"})
 
 _DISPLAY_TO_KIND: dict[str, NodeKind] = {
     "assumption": NodeKind.ASSUMPTION,
@@ -39,6 +43,7 @@ _DISPLAY_TO_KIND: dict[str, NodeKind] = {
     "fact": NodeKind.LEMMA,
     "proposition": NodeKind.PROPOSITION,
     "theorem": NodeKind.THEOREM,
+    "conjecture": NodeKind.THEOREM,
     "corollary": NodeKind.COROLLARY,
 }
 
@@ -139,18 +144,20 @@ _SECTION_PROOF_TARGET_RE = re.compile(
 )
 
 
-def _build_env_map_from_preamble(preamble: str) -> dict[str, NodeKind]:
+def _build_env_map_from_preamble(preamble: str) -> tuple[dict[str, NodeKind], set[str]]:
     """Extend default `ENV_TO_KIND` with custom `\\newtheorem{env}{Display}` aliases from preamble."""
     env_map = dict(ENV_TO_KIND)
+    conj_envs = set(_CONJECTURE_ENV_NAMES)
     for m in _NEWTHEOREM_RE.finditer(preamble):
         env_name = m.group("env").strip().lower()
         disp = re.sub(r"[^a-z]+", " ", m.group("disp").lower()).strip()
         first_word = disp.split()[0] if disp else ""
         if env_name not in env_map and first_word in _DISPLAY_TO_KIND:
-            # Skip unnumbered starred restatements like `\newtheorem*{thm*}{Theorem}` unless explicitly labeled
             if not env_name.endswith("*"):
                 env_map[env_name] = _DISPLAY_TO_KIND[first_word]
-    return env_map
+                if first_word == "conjecture":
+                    conj_envs.add(env_name)
+    return env_map, conj_envs
 
 
 def _parse_ref_targets(
@@ -295,7 +302,7 @@ def topological_sort(nodes: dict[str, PaperNode]) -> list[str]:
 
 
 _ENV_WRAPPER_NEWCMD_RE = re.compile(
-    r"\\(?:re)?newcommand\*?\s*\{\\(?P<macro>[A-Za-z]+)\}\s*"
+    r"\\(?:(?:re)?newcommand|providecommand)\*?\s*\{?\\(?P<macro>[A-Za-z]+)\}?\s*"
     r"\{\s*(?P<target>\\(?:begin|end)\{(?P<env>[A-Za-z][A-Za-z0-9*_-]*)\})\s*\}",
     re.IGNORECASE,
 )
@@ -351,39 +358,56 @@ def _expand_env_wrapper_macros(preamble: str, body: str, env_map: dict[str, Node
     if not macros:
         return body
     pat = re.compile(
-        r"\\(" + "|".join(re.escape(k) for k in sorted(macros.keys(), key=len, reverse=True)) + r")(?![A-Za-z])"
+        r"(?P<bs>\\+)(?P<name>"
+        + "|".join(re.escape(k) for k in sorted(macros.keys(), key=len, reverse=True))
+        + r")(?![A-Za-z])"
     )
-    return pat.sub(lambda m: macros[m.group(1)], body)
+
+    def _repl(m: re.Match[str]) -> str:
+        bs = m.group("bs")
+        if len(bs) % 2 == 0:
+            # Preceded by `\\` (LaTeX linebreak), NOT an invocation of `\macro`!
+            return m.group(0)
+        return bs[:-1] + macros[m.group("name")]
+
+    return pat.sub(_repl, body)
 
 
-_REF_WRAPPER_NEWCMD_RE = re.compile(
-    r"\\(?:re)?newcommand\*?\s*\{\\(?P<macro>[A-Za-z]+)\}\s*\[1\]\s*"
-    r"\{(?P<body>[^{}]*\\(?P<refcmd>(?:eq|c|C|auto)?ref)\{#1\}[^{}]*)\}",
+_REF_WRAPPER_HEAD_RE = re.compile(
+    r"(?:\\(?:(?:re)?newcommand|providecommand)\*?\s*\{?\\(?P<macro1>[A-Za-z]+)\}?\s*\[1\]\s*"
+    r"|\\def\s*\\(?P<macro2>[A-Za-z]+)\s*#1\s*)",
     re.IGNORECASE,
 )
-_REF_WRAPPER_DEF_RE = re.compile(
-    r"\\def\s*\\(?P<macro>[A-Za-z]+)\s*#1\s*"
-    r"\{(?P<body>[^{}]*\\(?P<refcmd>(?:eq|c|C|auto)?ref)\{#1\}[^{}]*)\}",
-    re.IGNORECASE,
-)
+_INNER_REF_ARG1_RE = re.compile(r"\\(?:eq|c|C|auto)?ref\{#1\}", re.IGNORECASE)
 
 
 def _expand_ref_wrapper_macros(preamble: str, body: str) -> str:
-    """Expand 1-arg preamble ref macros like `\\newcommand{\\thmref}[1]{Theorem~\\ref{#1}}` in `body`."""
+    """Expand 1-arg preamble ref macros (supporting nested braces like `\\textbf{Theorem~\\ref{#1}}`)."""
     macros: dict[str, str] = {}
-    for pattern in (_REF_WRAPPER_NEWCMD_RE, _REF_WRAPPER_DEF_RE):
-        for m in pattern.finditer(preamble):
-            macro = m.group("macro")
-            if macro.lower() not in {"ref", "eqref", "cref", "autoref", "label", "uses"}:
-                macros[macro] = m.group("body")
+    for m in _REF_WRAPPER_HEAD_RE.finditer(preamble):
+        macro = m.group("macro1") or m.group("macro2") or ""
+        if not macro or macro.lower() in {"ref", "eqref", "cref", "autoref", "label", "uses"}:
+            continue
+        pos = _skip_ws(preamble, m.end())
+        if pos < len(preamble) and preamble[pos] == "{":
+            grp = _read_balanced(preamble, pos, "{", "}")
+            if grp and _INNER_REF_ARG1_RE.search(grp[0]):
+                macros[macro] = grp[0]
     if not macros:
         return body
     pat = re.compile(
-        r"\\("
+        r"(?P<bs>\\+)(?P<name>"
         + "|".join(re.escape(k) for k in sorted(macros.keys(), key=len, reverse=True))
-        + r")(?![A-Za-z])\s*\{([^}]+)\}"
+        + r")(?![A-Za-z])\s*\{(?P<arg>[^}]+)\}"
     )
-    return pat.sub(lambda m: macros[m.group(1)].replace("#1", m.group(2)), body)
+
+    def _repl(m: re.Match[str]) -> str:
+        bs = m.group("bs")
+        if len(bs) % 2 == 0:
+            return m.group(0)
+        return bs[:-1] + macros[m.group("name")].replace("#1", m.group("arg"))
+
+    return pat.sub(_repl, body)
 
 
 def ingest_latex(tex_path: Path, strict_labels: bool = False) -> PaperDAG:
@@ -396,7 +420,7 @@ def ingest_latex(tex_path: Path, strict_labels: bool = False) -> PaperDAG:
     doc_match = re.search(r"\\begin\{document\}", text, re.IGNORECASE)
     end_doc_match = re.search(r"\\end\{document\}", text, re.IGNORECASE)
     preamble = text[: doc_match.start()] if doc_match else ""
-    env_map = _build_env_map_from_preamble(preamble)
+    env_map, conj_envs = _build_env_map_from_preamble(preamble)
     env_names_pat = "|".join(re.escape(k) for k in sorted(env_map.keys(), key=len, reverse=True))
     begin_env_re = re.compile(rf"\\begin\{{(?P<env>{env_names_pat})\}}", re.IGNORECASE)
 
@@ -567,6 +591,7 @@ def ingest_latex(tex_path: Path, strict_labels: bool = False) -> PaperDAG:
             dependencies=list(node_uses),
             cited_prerequisites=cited,
             lean_name=_sanitize_lean_name(node_id, used=used_lean_names),
+            is_conjecture=(env_raw.lower() in conj_envs),
         )
 
     all_known_labels: set[str] = set(nodes.keys()) | set(proof_label_to_node.keys()) | set(body_label_to_node.keys())
@@ -802,7 +827,7 @@ def ingest_latex(tex_path: Path, strict_labels: bool = False) -> PaperDAG:
         # Restrict to text after the last section or structural environment boundary
         # (do NOT split on display-math `\end{align}` / `\end{equation}` inside the lead-in sentence!)
         for boundary_re in (
-            r"\\(?:sub|subsub)?section\*?\{",
+            r"\\(?:sub|subsub)?section\*?\s*(?:\[[^\]]*\])?\s*\{",
             rf"\\end\{{(?:{env_names_pat}|proof|remark|example|figure|table|tikzpicture)\}}",
         ):
             bm = list(re.finditer(boundary_re, lead_text, re.IGNORECASE))

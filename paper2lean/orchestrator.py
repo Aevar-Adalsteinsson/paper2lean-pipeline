@@ -49,6 +49,7 @@ from .semantic_audit import run_semantic_gate
 from .verifier import (
     _audit_entire_workspace,
     _check_lake_dir_safe,
+    _validate_lake_manifest_json,
     _validate_lakefile_toml,
     audit_lean_source_text,
     extract_frozen_require_import_prefixes,
@@ -188,6 +189,7 @@ def run_pipeline(
             if specs_already_frozen:
                 pre_resume_violations = verify_specs_manifest(workspace_dir)
                 pre_resume_violations.extend(_validate_lakefile_toml(workspace_dir))
+                pre_resume_violations.extend(_validate_lake_manifest_json(workspace_dir))
                 if not pre_resume_violations:
                     extra_allowed = tuple(
                         dict.fromkeys(
@@ -221,10 +223,42 @@ def run_pipeline(
                         ]
                     )
                 )
+                # Pin `is_conjecture` against SHA-256-frozen `comparator.json["theorem_names"]` so
+                # editing `pipeline_state.json` before `--resume` cannot skip required theorems!
+                frozen_comp_p = workspace_dir / "comparator.json"
+                frozen_theorem_names: set[str] | None = None
+                if frozen_comp_p.is_file() and not is_reparse_or_escape(frozen_comp_p, workspace_dir):
+                    try:
+                        frozen_comp_obj = json.loads(frozen_comp_p.read_text(encoding="utf-8"))
+                        if isinstance(frozen_comp_obj.get("theorem_names"), list):
+                            frozen_theorem_names = set(frozen_comp_obj["theorem_names"])
+                    except (OSError, json.JSONDecodeError):
+                        state_viols.append("unreadable frozen comparator.json on --resume")
+                if frozen_theorem_names is not None:
+                    active_dag_theorems = {
+                        dag.nodes[nid].lean_name
+                        for nid in dag.topological_order
+                        if dag.nodes[nid].kind not in {NodeKind.ASSUMPTION, NodeKind.DEFINITION}
+                        and not dag.nodes[nid].is_conjecture
+                    }
+                    missing_frozen = sorted(frozen_theorem_names - active_dag_theorems)
+                    if missing_frozen:
+                        state_viols.append(
+                            f"frozen theorem(s) missing, renamed, or demoted in pipeline_state.json: {missing_frozen}"
+                        )
                 for nid in dag.topological_order:
                     node = dag.nodes[nid]
                     if node.kind == NodeKind.ASSUMPTION:
                         continue
+                    if (
+                        frozen_theorem_names is not None
+                        and node.kind != NodeKind.DEFINITION
+                        and node.lean_name in frozen_theorem_names
+                        and node.is_conjecture
+                    ):
+                        state_viols.append(
+                            f"tampered `is_conjecture=true` on frozen theorem `{nid}` (`{node.lean_name}`)"
+                        )
                     if not is_valid_lean_ident(node.lean_name):
                         state_viols.append(f"invalid lean_name `{node.lean_name!r}` on node `{nid}`")
                     if node.lean_spec.strip():
@@ -297,7 +331,7 @@ def run_pipeline(
                 (
                     formalizer_backend
                     if formalizer_backend is not None
-                    else build_formalizer_backend(config)
+                    else build_formalizer_backend(config, for_refactor=True)
                 )
                 if config.enable_spec_refactor
                 else None
@@ -420,33 +454,61 @@ def run_pipeline(
                 nid
                 for nid in dag.topological_order
                 if dag.nodes[nid].kind not in {NodeKind.ASSUMPTION, NodeKind.DEFINITION}
+                and not dag.nodes[nid].is_conjecture
                 and dag.nodes[nid].status == NodeStatus.ESCALATED
+            ]
+            required_theorems = [
+                nid
+                for nid in dag.topological_order
+                if dag.nodes[nid].kind not in {NodeKind.ASSUMPTION, NodeKind.DEFINITION}
+                and not dag.nodes[nid].is_conjecture
             ]
 
             # Stage 6: Hardened Lean 4.35+ verification
-            verification = verify_lean_project(
-                workspace_dir, config, expected_digests=frozen_digests
-            )
-            if verification.accepted:
-                for nid in dag.topological_order:
-                    node = dag.nodes[nid]
-                    if node.kind not in {NodeKind.ASSUMPTION, NodeKind.DEFINITION}:
-                        node.status = NodeStatus.VERIFIED
-                        node.escalation_reason = ""
-                dag.audit_log.append("Stage 6 hardened verification ACCEPTED.")
-            elif escalated_nodes:
+            if not required_theorems:
+                verification = VerificationReport(
+                    accepted=False,
+                    sandboxed=False,
+                    build_ok=False,
+                    comparator_ok=False,
+                    check_ok=False,
+                    static_audit_ok=True,
+                    warnings=[
+                        "Workspace contains only open conjectures/definitions (0 required theorems to prove)."
+                    ],
+                )
                 dag.audit_log.append(
-                    f"Stage 6 verification rejected due to {len(escalated_nodes)} "
-                    f"escalated node(s): {escalated_nodes}. Completed proofs preserved for --resume."
+                    "Stage 6 skipped theorem verification: 0 non-conjecture theorems in workspace."
                 )
             else:
-                for nid in dag.topological_order:
-                    node = dag.nodes[nid]
-                    if node.status == NodeStatus.PROVED:
-                        node.status = NodeStatus.FAILED
-                dag.audit_log.append(
-                    f"Stage 6 hardened verification REJECTED: {'; '.join(verification.errors[:3])}"
+                verification = verify_lean_project(
+                    workspace_dir, config, expected_digests=frozen_digests
                 )
+                if verification.accepted:
+                    for nid in dag.topological_order:
+                        node = dag.nodes[nid]
+                        if (
+                            node.kind not in {NodeKind.ASSUMPTION, NodeKind.DEFINITION}
+                            and not node.is_conjecture
+                        ):
+                            node.status = NodeStatus.VERIFIED
+                            node.escalation_reason = ""
+                        elif node.is_conjecture:
+                            node.status = NodeStatus.SPEC_FROZEN
+                    dag.audit_log.append("Stage 6 hardened verification ACCEPTED.")
+                elif escalated_nodes:
+                    dag.audit_log.append(
+                        f"Stage 6 verification rejected due to {len(escalated_nodes)} "
+                        f"escalated node(s): {escalated_nodes}. Completed proofs preserved for --resume."
+                    )
+                else:
+                    for nid in dag.topological_order:
+                        node = dag.nodes[nid]
+                        if node.status == NodeStatus.PROVED:
+                            node.status = NodeStatus.FAILED
+                    dag.audit_log.append(
+                        f"Stage 6 hardened verification REJECTED: {'; '.join(verification.errors[:3])}"
+                    )
             save_state(dag, state_path)
     except WorkspaceTamperError:
         tampered = True

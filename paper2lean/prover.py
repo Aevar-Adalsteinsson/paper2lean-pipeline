@@ -16,7 +16,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 from typing import Callable
@@ -45,10 +44,46 @@ from .lean_syntax import (
 from .models import NodeKind, NodeStatus, PaperDAG, PaperNode, PipelineMode
 from .verifier import (
     _check_lake_dir_safe,
+    _lake_cmd,
     _maybe_sandbox_cmd,
+    _resolve_bwrap_binary,
+    _resolve_cli_executable,
+    _run_subprocess,
+    _validate_workspace_lake_config,
     audit_lean_source_text,
     extract_frozen_require_import_prefixes,
 )
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _exec_subprocess(
+    cmd: list[str],
+    cwd: Path,
+    timeout: int,
+    stdin_text: str | None = None,
+) -> tuple[int, str, str]:
+    """Run via `_run_subprocess` (process-tree cleanup), preserving `mock.patch('subprocess.run')`."""
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=cwd,
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+            return proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired:
+            return 124, "", f"Command timed out after {timeout}s"
+        except OSError as exc:
+            return 127, "", f"Failed to execute command: {exc}"
+    return _run_subprocess(cmd, cwd, timeout=timeout, stdin_text=stdin_text)
+
 
 class WorkspaceTamperError(RuntimeError):
     """Fail-closed exception raised immediately when a CLI backend tampers with workspace or packages."""
@@ -69,14 +104,6 @@ _BANNED_CANDIDATE_TOKENS_RE = re.compile(
     r"|#[A-Za-z_]\w*)"
 )
 _TRAILING_IN_RE = re.compile(r"\bin\s*$")
-
-
-def _lake_cmd(config: PipelineConfig, *args: str) -> list[str]:
-    if not is_official_lean_toolchain(config.lean_toolchain):
-        raise ValueError(f"Refusing non-official lean_toolchain: {config.lean_toolchain!r}")
-    if shutil.which("elan"):
-        return ["elan", "run", config.lean_toolchain, "lake", *args]
-    return ["lake", *args]
 
 
 _LAKE_NOISE_LINE_RE = re.compile(
@@ -175,13 +202,13 @@ def _check_lean_snippet(
     if hygiene_errors:
         return False, "Hygiene/signature check failed: " + "; ".join(hygiene_errors)
 
-    has_bwrap = shutil.which(os.environ.get("COMPARATOR_BWRAP", "bwrap")) is not None
+    has_bwrap = _resolve_bwrap_binary(project_dir) is not None
     if config.require_sandbox and not has_bwrap:
         return False, "require_sandbox=true but Linux `bwrap` is unavailable for Lean probe."
 
-    lake_viols = _check_lake_dir_safe(project_dir)
-    if lake_viols:
-        return False, "Unsafe `.lake` directory: " + "; ".join(lake_viols)
+    cfg_errs = _validate_workspace_lake_config(project_dir)
+    if cfg_errs:
+        return False, "Unsafe workspace Lake config: " + "; ".join(cfg_errs[:4])
     probe_dir = project_dir / ".lake" / "p2l_probes"
     probe_dir.mkdir(parents=True, exist_ok=True)
 
@@ -212,22 +239,21 @@ def _check_lean_snippet(
     try:
         rel_probe = tmp_path.relative_to(project_dir)
         cmd = _maybe_sandbox_cmd(
-            _lake_cmd(config, "lean", str(rel_probe)),
+            _lake_cmd(
+                config,
+                "lean",
+                str(rel_probe),
+                forbidden_root=project_dir,
+                allow_mock_fallback=(subprocess.run is not _ORIG_SUBPROCESS_RUN),
+            ),
             project_dir,
             use_bwrap=(has_bwrap and config.require_sandbox),
         )
-        proc = subprocess.run(
-            cmd,
-            cwd=project_dir,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-            check=False,
-        )
-        diag = (proc.stderr + "\n" + proc.stdout).strip()
-        if proc.returncode != 0:
+        rc, stdout_str, stderr_str = _run_subprocess(cmd, project_dir, timeout=timeout_s)
+        diag = (stderr_str + "\n" + stdout_str).strip()
+        if rc == 124:
+            return False, f"Lean elaboration timed out after {timeout_s}s"
+        if rc != 0:
             return False, diag
         if re.search(r"declaration uses ['`\"]sorry['`\"]", diag) or "sorryAx" in diag:
             return False, f"Candidate uses sorry/sorryAx:\n{diag}"
@@ -239,7 +265,7 @@ def _check_lean_snippet(
         dep_ax_re = re.compile(
             rf"^'(?:_root_\.)?{re.escape(expected_name)}'\s+depends on axioms:\s*\[([^\]]+)\]\s*$"
         )
-        stdout_lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        stdout_lines = [ln.strip() for ln in stdout_str.splitlines() if ln.strip()]
         if not stdout_lines:
             return False, f"Missing `#print axioms` output for `{expected_name}`:\n{diag}"
 
@@ -298,7 +324,7 @@ def _batch_screen_tier0(
     project_dir = project_dir.resolve()
     if not is_valid_lean_ident(expected_name):
         return None, f"Invalid expected declaration name `{expected_name!r}`."
-    has_bwrap = shutil.which(os.environ.get("COMPARATOR_BWRAP", "bwrap")) is not None
+    has_bwrap = _resolve_bwrap_binary(project_dir) is not None
     if config.require_sandbox and not has_bwrap:
         return None, ""
 
@@ -322,9 +348,9 @@ def _batch_screen_tier0(
             return None, ""
         renamed_blocks.append(f"{rhead} := by\n{body}\n#print axioms _root_.{alias}\n")
 
-    lake_viols = _check_lake_dir_safe(project_dir)
-    if lake_viols:
-        return None, "Unsafe `.lake` directory: " + "; ".join(lake_viols)
+    cfg_errs = _validate_workspace_lake_config(project_dir)
+    if cfg_errs:
+        return None, "Unsafe workspace Lake config: " + "; ".join(cfg_errs[:4])
     probe_dir = project_dir / ".lake" / "p2l_probes"
     probe_dir.mkdir(parents=True, exist_ok=True)
     content = "\n".join(
@@ -353,20 +379,19 @@ def _batch_screen_tier0(
         rel_probe = tmp_path.relative_to(project_dir)
         batch_timeout = max(config.tier0_timeout_seconds, min(60, config.tier0_timeout_seconds * 2))
         cmd = _maybe_sandbox_cmd(
-            _lake_cmd(config, "lean", str(rel_probe)),
+            _lake_cmd(
+                config,
+                "lean",
+                str(rel_probe),
+                forbidden_root=project_dir,
+                allow_mock_fallback=(subprocess.run is not _ORIG_SUBPROCESS_RUN),
+            ),
             project_dir,
             use_bwrap=(has_bwrap and config.require_sandbox),
         )
-        proc = subprocess.run(
-            cmd,
-            cwd=project_dir,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=batch_timeout,
-            check=False,
-        )
+        rc, stdout_str, _stderr_str = _exec_subprocess(cmd, project_dir, timeout=batch_timeout)
+        if rc in {124, 127}:
+            return None, ""
         permitted_set = set(config.permitted_axioms)
         no_ax_re = re.compile(
             r"^'(?:_root_\.)?_p2l_t0_(\d+)'\s+does not depend on any axioms\s*$"
@@ -377,7 +402,7 @@ def _batch_screen_tier0(
         passing: list[int] = []
         seen_any_axiom_line = False
         first_err = ""
-        for raw_ln in proc.stdout.splitlines():
+        for raw_ln in stdout_str.splitlines():
             ln = raw_ln.strip()
             if not ln:
                 continue
@@ -464,16 +489,50 @@ _PKG_CONFIG_FILENAMES: frozenset[str] = frozenset(
 _FULL_HASH_FILE_LIMIT: int = 2000
 
 
-def _snapshot_lake_packages_digests(project_dir: Path) -> tuple[dict[Path, str], list[str]]:
-    """Fast `os.scandir()` integrity snapshot of `.lake/packages/` (handles Mathlib's 148k+ files in ~1s).
+def _collect_imported_mathlib_olean_rels(project_dir: Path) -> set[Path]:
+    """Return relative `.lake/packages/` paths for Mathlib `.olean`s directly imported by `Specs/Defs.lean`."""
+    defs_p = project_dir / "Specs" / "Defs.lean"
+    if not defs_p.is_file() or is_reparse_or_escape(defs_p, project_dir / "Specs"):
+        return set()
+    rels: set[Path] = set()
+    try:
+        text = defs_p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return set()
+    for m in re.finditer(r"^\s*import\s+(Mathlib(?:\.[A-Za-z0-9_']+)*)\b", text, re.MULTILINE):
+        mod = m.group(1)
+        rel = Path("mathlib", ".lake", "build", "lib", "lean", *mod.split(".")).with_suffix(".olean")
+        rels.add(rel)
+    return rels
 
-    - Rejects symlinks and Windows NTFS junctions on EVERY directory and file.
-    - Always computes full streaming SHA-256 for all Lake config files (`lakefile.*`,
-      `lake-manifest.json`, `lean-toolchain`), and for ALL regular files when the package tree
-      contains `<= 2,000` files (small/local packages).
+
+def _is_git_security_file(rel: Path) -> bool:
+    """True for a regular `.git` pointer file, `.git/config`, `.git/HEAD`, `.git/hooks/*`, `.git/info/*`."""
+    parts_l = [p.lower() for p in rel.parts]
+    if ".git" not in parts_l:
+        return False
+    git_idx = parts_l.index(".git")
+    sub = parts_l[git_idx + 1 :]
+    if not sub:
+        return True
+    if sub[0] in {"config", "head"} and len(sub) == 1:
+        return True
+    return sub[0] in {"hooks", "info"}
+
+
+def _snapshot_lake_packages_digests(project_dir: Path) -> tuple[dict[Path, str], list[str]]:
+    """Fast `os.scandir()` integrity snapshot of `.lake/packages/` (handles Mathlib's 148k+ files in ~5s).
+
+    - Rejects symlinks and Windows NTFS junctions on EVERY directory and file, including inside `.git/`.
+    - Always computes full streaming SHA-256 for:
+        (a) all Lake config files (`lakefile.*`, `lake-manifest.json`, `lean-toolchain`),
+        (b) all `.git/config`, `.git/HEAD`, and `.git/hooks/*` files,
+        (c) all directly-imported Mathlib `.olean`s referenced by `Specs/Defs.lean`, and
+        (d) ALL regular files when the package tree contains `<= 2,000` files.
     - On large package trees (e.g., Mathlib with ~148,000 files / ~8 GB), records
-      `(size, mtime_ns, ctime_ns, ino)` from `os.scandir()` with zero extra syscalls per file so
-      every added/removed/modified/replaced file is caught in ~1s instead of >10 minutes.
+      `(size, mtime_ns, ctime_ns, ino, win_attrs)` from `os.scandir()` with zero extra syscalls.
+      (Note: for untrusted CLI agents on large trees, OS sandboxing via Linux `bwrap` or a
+      container/VM remains the primary tamper/RCE boundary.)
     """
     pkg_dir = project_dir / ".lake" / "packages"
     if is_reparse_or_escape(pkg_dir, project_dir / ".lake"):
@@ -483,16 +542,15 @@ def _snapshot_lake_packages_digests(project_dir: Path) -> tuple[dict[Path, str],
 
     symlinks: list[str] = []
     entries: list[tuple[Path, str, os.stat_result]] = []
+    git_entries: list[tuple[Path, str, os.stat_result]] = []
     pkg_dir_str = str(pkg_dir)
-    stack: list[str] = [pkg_dir_str]
+    stack: list[tuple[str, bool]] = [(pkg_dir_str, False)]
 
     while stack:
-        cur = stack.pop()
+        cur, in_git = stack.pop()
         try:
             with os.scandir(cur) as it:
                 for entry in it:
-                    if entry.name == ".git":
-                        continue
                     rel = Path(os.path.relpath(entry.path, pkg_dir_str))
                     try:
                         if entry.is_symlink():
@@ -505,24 +563,39 @@ def _snapshot_lake_packages_digests(project_dir: Path) -> tuple[dict[Path, str],
                     except OSError:
                         symlinks.append(str(rel))
                         continue
+                    child_in_git = in_git or (entry.name.lower() == ".git")
                     if entry.is_dir(follow_symlinks=False):
-                        stack.append(entry.path)
+                        # Inside `.git`, descend into root & `hooks` (skipping giant `.git/objects` pack tree)
+                        if not in_git or entry.name.lower() in {"hooks", "info"}:
+                            stack.append((entry.path, child_in_git))
                     elif entry.is_file(follow_symlinks=False):
-                        entries.append((rel, entry.path, st))
+                        if child_in_git:
+                            if _is_git_security_file(rel):
+                                git_entries.append((rel, entry.path, st))
+                        else:
+                            entries.append((rel, entry.path, st))
         except OSError:
             symlinks.append(os.path.relpath(cur, pkg_dir_str))
 
     full_hash_all = len(entries) <= _FULL_HASH_FILE_LIMIT
+    imported_oleans = _collect_imported_mathlib_olean_rels(project_dir) if not full_hash_all else set()
     digests: dict[Path, str] = {}
+    for rel, full_path, _st in git_entries:
+        try:
+            with open(full_path, "rb") as fh:
+                digests[rel] = hashlib.file_digest(fh, "sha256").hexdigest()
+        except OSError:
+            digests[rel] = "<unreadable>"
     for rel, full_path, st in entries:
-        if full_hash_all or rel.name.lower() in _PKG_CONFIG_FILENAMES:
+        if full_hash_all or rel.name.lower() in _PKG_CONFIG_FILENAMES or rel in imported_oleans:
             try:
                 with open(full_path, "rb") as fh:
                     digests[rel] = hashlib.file_digest(fh, "sha256").hexdigest()
             except OSError:
                 digests[rel] = "<unreadable>"
         else:
-            digests[rel] = f"STAT:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_ino}"
+            win_attr = getattr(st, "st_file_attributes", 0) if os.name == "nt" else 0
+            digests[rel] = f"STAT:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_ino}:{win_attr}"
     return digests, sorted(symlinks)
 
 
@@ -720,29 +793,27 @@ class CLIAgentBackend(ProverBackend):
                 arg.replace("{prompt_file}", str(prompt_file)).replace("{prompt}", str(prompt_file))
                 for arg in config.cli_command
             ]
+            try:
+                cmd[0] = _resolve_cli_executable(
+                    cmd[0],
+                    forbidden_root=project_dir,
+                    allow_mock_fallback=(subprocess.run is not _ORIG_SUBPROCESS_RUN),
+                )
+            except FileNotFoundError as exc:
+                try:
+                    if not _check_lake_dir_safe(project_dir) and not is_symlink_or_junction(prompt_file):
+                        prompt_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return False, "", str(exc)
             stdin_data = None if uses_file_arg else prompt
             before_lean_files = _snapshot_workspace_lean_files(project_dir)
             before_pkg_digests = _snapshot_lake_packages_digests(project_dir)
 
             try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=project_dir,
-                    input=stdin_data,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=180,
-                    check=False,
+                rc, stdout_str, stderr_str = _exec_subprocess(
+                    cmd, project_dir, timeout=180, stdin_text=stdin_data
                 )
-            except (subprocess.TimeoutExpired, OSError) as exc:
-                side_err = _verify_and_cleanup_cli_side_effects(
-                    project_dir, before_lean_files, before_pkg_digests, expected_digests
-                )
-                if side_err:
-                    raise WorkspaceTamperError(f"{side_err} (during failed invocation: {exc})") from exc
-                return False, "", f"CLI agent invocation failed: {exc}"
             finally:
                 try:
                     if not _check_lake_dir_safe(project_dir) and not is_symlink_or_junction(prompt_file):
@@ -755,16 +826,18 @@ class CLIAgentBackend(ProverBackend):
             )
             if side_err:
                 raise WorkspaceTamperError(side_err)
+            if rc in {124, 127}:
+                return False, "", f"CLI agent invocation failed: {stderr_str}"
 
-            if proc.returncode != 0:
+            if rc != 0:
                 last_diag = (
-                    f"CLI agent exited rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[:600]}"
+                    f"CLI agent exited rc={rc}: {(stderr_str or stdout_str).strip()[:600]}"
                 )
                 continue
 
-            candidate = _extract_lean_code_block(proc.stdout)
+            candidate = _extract_lean_code_block(stdout_str)
             if not candidate:
-                last_diag = f"Agent returned no ```lean``` code block. Stdout: {proc.stdout[:400]}"
+                last_diag = f"Agent returned no ```lean``` code block. Stdout: {stdout_str[:400]}"
                 continue
 
             ok, diag = _check_lean_snippet(
@@ -836,27 +909,28 @@ class CLIAgentBackend(ProverBackend):
             arg.replace("{prompt_file}", str(prompt_file)).replace("{prompt}", str(prompt_file))
             for arg in config.cli_command
         ]
+        try:
+            cmd[0] = _resolve_cli_executable(
+                cmd[0],
+                forbidden_root=project_dir,
+                allow_mock_fallback=(subprocess.run is not _ORIG_SUBPROCESS_RUN),
+            )
+        except FileNotFoundError as exc:
+            try:
+                if not _check_lake_dir_safe(project_dir) and not is_symlink_or_junction(prompt_file):
+                    prompt_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False, current_proof, str(exc)
         before_lean_files = _snapshot_workspace_lean_files(project_dir)
         before_pkg_digests = _snapshot_lake_packages_digests(project_dir)
         try:
-            proc = subprocess.run(
+            rc, stdout_str, _stderr_str = _exec_subprocess(
                 cmd,
-                cwd=project_dir,
-                input=None if uses_file_arg else prompt,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                project_dir,
                 timeout=120,
-                check=False,
+                stdin_text=None if uses_file_arg else prompt,
             )
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            side_err = _verify_and_cleanup_cli_side_effects(
-                project_dir, before_lean_files, before_pkg_digests, expected_digests
-            )
-            if side_err:
-                raise WorkspaceTamperError(f"{side_err} (during failed golf invocation: {exc})") from exc
-            return False, current_proof, "CLI golf timed out/failed."
         finally:
             try:
                 if not _check_lake_dir_safe(project_dir) and not is_symlink_or_junction(prompt_file):
@@ -868,9 +942,11 @@ class CLIAgentBackend(ProverBackend):
         )
         if side_err:
             raise WorkspaceTamperError(side_err)
-        if proc.returncode != 0:
-            return False, current_proof, f"CLI golf exited rc={proc.returncode}."
-        cand = _extract_lean_code_block(proc.stdout)
+        if rc in {124, 127}:
+            return False, current_proof, "CLI golf timed out/failed."
+        if rc != 0:
+            return False, current_proof, f"CLI golf exited rc={rc}."
+        cand = _extract_lean_code_block(stdout_str)
         if not cand or not _is_strictly_shorter_proof(cand, current_proof):
             return False, current_proof, "CLI golf did not produce a shorter proof."
         ok, _ = _check_lean_snippet(
@@ -1091,38 +1167,36 @@ def build_backend(config: PipelineConfig) -> ProverBackend:
 
 
 def _ensure_defs_built(project_dir: Path, config: PipelineConfig) -> tuple[bool, str]:
-    has_bwrap = shutil.which(os.environ.get("COMPARATOR_BWRAP", "bwrap")) is not None
+    has_bwrap = _resolve_bwrap_binary(project_dir) is not None
     if config.require_sandbox and not has_bwrap:
         return False, "require_sandbox=true but Linux `bwrap` is unavailable."
-    lake_viols = _check_lake_dir_safe(project_dir)
-    if lake_viols:
-        return False, "Unsafe `.lake` directory: " + "; ".join(lake_viols)
-    tc_err = verify_workspace_toolchain_file(project_dir)
-    if tc_err:
-        return False, tc_err
+    cfg_errs = _validate_workspace_lake_config(project_dir)
+    if cfg_errs:
+        return False, "Unsafe workspace Lake config: " + "; ".join(cfg_errs[:4])
     try:
         (project_dir / ".lake").mkdir(exist_ok=True)
         targets = ["Specs.Defs"]
         if (project_dir / "Specs" / "Sanity.lean").exists():
             targets.append("Specs.Sanity")
         cmd = _maybe_sandbox_cmd(
-            _lake_cmd(config, "build", *targets),
+            _lake_cmd(
+                config,
+                "build",
+                *targets,
+                forbidden_root=project_dir,
+                allow_mock_fallback=(subprocess.run is not _ORIG_SUBPROCESS_RUN),
+            ),
             project_dir,
             use_bwrap=(has_bwrap and config.require_sandbox),
             writable_local_deps=True,
         )
-        proc = subprocess.run(
+        rc, stdout_str, stderr_str = _exec_subprocess(
             cmd,
-            cwd=project_dir,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            project_dir,
             timeout=(600 if config.use_mathlib else 180),
-            check=False,
         )
-        combined = "\n".join(p for p in (proc.stdout.strip(), proc.stderr.strip()) if p)
-        return proc.returncode == 0, combined
+        combined = "\n".join(p for p in (stdout_str.strip(), stderr_str.strip()) if p)
+        return rc == 0, combined
     except (subprocess.TimeoutExpired, OSError) as exc:
         return False, str(exc)
 
@@ -1210,12 +1284,12 @@ def _probe_unused_tactic_lines(
     Returns `(0-based line indices inside proof_decl flagged by linter, raw warning summary)`.
     """
     project_dir = project_dir.resolve()
-    has_bwrap = shutil.which(os.environ.get("COMPARATOR_BWRAP", "bwrap")) is not None
+    has_bwrap = _resolve_bwrap_binary(project_dir) is not None
     if config.require_sandbox and not has_bwrap:
         return set(), ""
-    lake_viols = _check_lake_dir_safe(project_dir)
-    if lake_viols:
-        return set(), "Unsafe `.lake` directory: " + "; ".join(lake_viols)
+    cfg_errs = _validate_workspace_lake_config(project_dir)
+    if cfg_errs:
+        return set(), "Unsafe workspace Lake config: " + "; ".join(cfg_errs[:4])
     extra_allowed = _resolve_extra_allowed_imports(project_dir, config)
     if audit_lean_source_text(
         proof_decl, "lint-probe", enforce_import_allowlist=True, extra_allowed_imports=extra_allowed
@@ -1244,24 +1318,23 @@ def _probe_unused_tactic_lines(
     try:
         eff_timeout = max(timeout_s, 90) if config.use_mathlib else timeout_s
         cmd = _maybe_sandbox_cmd(
-            _lake_cmd(config, "lean", str(tmp_path.relative_to(project_dir))),
+            _lake_cmd(
+                config,
+                "lean",
+                str(tmp_path.relative_to(project_dir)),
+                forbidden_root=project_dir,
+                allow_mock_fallback=(subprocess.run is not _ORIG_SUBPROCESS_RUN),
+            ),
             project_dir,
             use_bwrap=(has_bwrap and config.require_sandbox),
         )
-        proc = subprocess.run(
-            cmd,
-            cwd=project_dir,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=eff_timeout,
-            check=False,
-        )
+        rc, stdout_str, stderr_str = _exec_subprocess(cmd, project_dir, timeout=eff_timeout)
+        if rc in {124, 127}:
+            return set(), ""
         flagged: set[int] = set()
         hints: list[str] = []
         warn_re = re.compile(r":(\d+):\d+:\s*warning:(.+)")
-        for ln in (proc.stdout + "\n" + proc.stderr).splitlines():
+        for ln in (stdout_str + "\n" + stderr_str).splitlines():
             m = warn_re.search(ln)
             if m:
                 lineno = int(m.group(1))
@@ -1584,11 +1657,8 @@ def prove_dag(
                 _finalize_proved_node(node.lean_proof.strip(), tier, "", outcome_prefix="RESUMED")
                 continue
             # Preserve diagnostic in audit_log before clearing stale/invalid proof
-            prior_proof_diag = (
-                _extract_relevant_lean_diag(existing_diag, 240).splitlines()[0]
-                if existing_diag
-                else ""
-            )
+            rel_existing = _extract_relevant_lean_diag(existing_diag, 240) if existing_diag else ""
+            prior_proof_diag = rel_existing.splitlines()[0] if rel_existing else ""
             dag.audit_log.append(
                 f"Warning: pre-supplied/resumed proof for `{nid}` failed verification and was cleared: "
                 f"{prior_proof_diag or 'unknown error'}"
@@ -1634,7 +1704,8 @@ def prove_dag(
                 proved = True
                 break
             if not tier0_diag and diag:
-                tier0_diag = _extract_relevant_lean_diag(diag, 200).splitlines()[0]
+                rel_t0 = _extract_relevant_lean_diag(diag, 200)
+                tier0_diag = rel_t0.splitlines()[0] if rel_t0 else ""
 
         if proved:
             continue

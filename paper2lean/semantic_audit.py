@@ -159,24 +159,26 @@ _BINARY_MINUS_RE = re.compile(r"(?<![/-])-(?![>/-])")
 # Exclude `->`, `=>`, and `|>` from matching `>` order/positivity guards!
 _NONNEG_LIT = r"(?:0|[1-9]\d*)(?:\.\d+)?"
 _POS_LIT = r"(?:[1-9]\d*(?:\.\d+)?|0\.\d*[1-9]\d*)"
+# Reject preceding unary minus (including spaced `- 1`) and negation (`¬ (0 < x)` / `Not (0 < x)`)
+_NO_NEG_PREFIX = r"(?<!-)(?<!-\s)(?<!¬\s)(?<!¬)(?<!¬\s\()(?<!¬\()"
 _NAT_GUARD_RE = re.compile(r"(?:≤|<=|≥|>=|<|(?<![-=|])>|\bNat\.le\b)")
 _DIV_GUARD_RE = re.compile(
     rf"(?:≠\s*0|!=\s*0|0\s*≠|0\s*!=|\bNeZero\b|\bPos\b"
-    rf"|(?<![\w'.-]){_NONNEG_LIT}\s*<"
+    rf"|{_NO_NEG_PREFIX}(?<![\w'.-]){_NONNEG_LIT}\s*<"
     rf"|(?<![-=|])>\s*{_NONNEG_LIT}(?![\w'.])(?!\s*-)"
-    rf"|(?<![\w'.-]){_POS_LIT}\s*(?:≤|<=)"
+    rf"|{_NO_NEG_PREFIX}(?<![\w'.-]){_POS_LIT}\s*(?:≤|<=)"
     rf"|(?:≥|>=)\s*{_POS_LIT}(?![\w'.])(?!\s*-))"
 )
 _SQRT_GUARD_RE = re.compile(
     rf"(?:\bPos\b"
-    rf"|(?<![\w'.-]){_NONNEG_LIT}\s*(?:≤|<=|<)"
+    rf"|{_NO_NEG_PREFIX}(?<![\w'.-]){_NONNEG_LIT}\s*(?:≤|<=|<)"
     rf"|(?:≥|>=|(?<![-=|])>)\s*{_NONNEG_LIT}(?![\w'.])(?!\s*-))"
 )
 _LOG_GUARD_RE = re.compile(
     rf"(?:\bPos\b"
-    rf"|(?<![\w'.-]){_NONNEG_LIT}\s*<"
+    rf"|{_NO_NEG_PREFIX}(?<![\w'.-]){_NONNEG_LIT}\s*<"
     rf"|(?<![-=|])>\s*{_NONNEG_LIT}(?![\w'.])(?!\s*-)"
-    rf"|(?<![\w'.-]){_POS_LIT}\s*(?:≤|<=)"
+    rf"|{_NO_NEG_PREFIX}(?<![\w'.-]){_POS_LIT}\s*(?:≤|<=)"
     rf"|(?:≥|>=)\s*{_POS_LIT}(?![\w'.])(?!\s*-))"
 )
 _NAT_EXPR_HINT_RE = re.compile(r"(?:\.(?:length|card|size|count)\b|\bNat\.[A-Za-z_])")
@@ -287,18 +289,32 @@ def _has_unguarded_nat_sub(inspect_target: str, hyps_region: str) -> bool:
     return False
 
 
-def _var_has_pos_guard(var: str, hyps_region: str) -> bool:
+def _strip_negated_clauses(hyps_region: str) -> str:
+    """Remove negated propositions (`¬ (...)` / `Not (...)`) and spaced negative literals (`- 1`) from guard matching."""
+    cleaned = re.sub(r"(?:¬|\bNot\b)\s*\([^()]*\)", " ", hyps_region)
+    cleaned = re.sub(r"(?<![\w')\]}])-\s+(?=\d)", "-", cleaned)
+    return cleaned
+
+
+def _var_term_pat(var: str) -> str:
+    """Match either bare `var` or type-ascribed `(var : T)`."""
     v = re.escape(var)
+    return rf"(?:\b{v}\b|\(\s*\b{v}\b\s*:[^()]+\))"
+
+
+def _var_has_pos_guard(var: str, hyps_region: str) -> bool:
+    vt = _var_term_pat(var)
+    hyps = _strip_negated_clauses(hyps_region)
     return bool(
         re.search(
-            rf"(?:(?<![\w'.-]){_NONNEG_LIT}\s*<\s*\b{v}\b"
-            rf"|\b{v}\b\s*(?<![-=|])>\s*{_NONNEG_LIT}(?![\w'.])(?!\s*-)"
-            rf"|(?<![\w'.-]){_POS_LIT}\s*(?:≤|<=)\s*\b{v}\b"
-            rf"|\b{v}\b\s*(?:≥|>=)\s*{_POS_LIT}(?![\w'.])(?!\s*-)"
-            rf"|\bPos\s+\b{v}\b"
-            rf"|\b{v}\b\s*∈\s*Set\.Ioi\s+{_NONNEG_LIT}(?![\w'.])"
-            rf"|\b{v}\b\s*∈\s*Set\.Ici\s+{_POS_LIT}(?![\w'.]))",
-            hyps_region,
+            rf"(?:(?<![\w'.-]){_NONNEG_LIT}\s*<\s*{vt}"
+            rf"|{vt}\s*(?<![-=|])>\s*{_NONNEG_LIT}(?![\w'.])(?!\s*-)"
+            rf"|(?<![\w'.-]){_POS_LIT}\s*(?:≤|<=)\s*{vt}"
+            rf"|{vt}\s*(?:≥|>=)\s*{_POS_LIT}(?![\w'.])(?!\s*-)"
+            rf"|\bPos\s+{vt}"
+            rf"|{vt}\s*∈\s*Set\.Ioi\s+{_NONNEG_LIT}(?![\w'.])"
+            rf"|{vt}\s*∈\s*Set\.Ici\s+{_POS_LIT}(?![\w'.]))",
+            hyps,
         )
     )
 
@@ -306,11 +322,12 @@ def _var_has_pos_guard(var: str, hyps_region: str) -> bool:
 def _var_has_div_guard(var: str, hyps_region: str) -> bool:
     if _var_has_pos_guard(var, hyps_region):
         return True
-    v = re.escape(var)
+    vt = _var_term_pat(var)
+    hyps = _strip_negated_clauses(hyps_region)
     return bool(
         re.search(
-            rf"(?:\b{v}\b\s*(?:≠|!=)\s*0|0\s*(?:≠|!=)\s*\b{v}\b|\bNeZero\s+\b{v}\b)",
-            hyps_region,
+            rf"(?:{vt}\s*(?:≠|!=)\s*0|0\s*(?:≠|!=)\s*{vt}|\bNeZero\s+{vt})",
+            hyps,
         )
     )
 
@@ -318,27 +335,34 @@ def _var_has_div_guard(var: str, hyps_region: str) -> bool:
 def _var_has_nonneg_guard(var: str, hyps_region: str) -> bool:
     if _var_has_pos_guard(var, hyps_region):
         return True
-    v = re.escape(var)
+    vt = _var_term_pat(var)
+    hyps = _strip_negated_clauses(hyps_region)
     return bool(
         re.search(
-            rf"(?:(?<![\w'.-]){_NONNEG_LIT}\s*(?:≤|<=|<)\s*\b{v}\b"
-            rf"|\b{v}\b\s*(?:≥|>=|(?<![-=|])>)\s*{_NONNEG_LIT}(?![\w'.])(?!\s*-)"
-            rf"|\b{v}\b\s*∈\s*Set\.Ici\s+{_NONNEG_LIT}(?![\w'.]))",
-            hyps_region,
+            rf"(?:(?<![\w'.-]){_NONNEG_LIT}\s*(?:≤|<=|<)\s*{vt}"
+            rf"|{vt}\s*(?:≥|>=|(?<![-=|])>)\s*{_NONNEG_LIT}(?![\w'.])(?!\s*-)"
+            rf"|{vt}\s*∈\s*Set\.Ici\s+{_NONNEG_LIT}(?![\w'.]))",
+            hyps,
         )
     )
+
+
+_PURE_POS_CALL_RE = re.compile(
+    r"^(?:Real\.exp|Nat\.factorial)\s+(?:[^\W\d][\w']*|\([^()]+\)|[0-9]+)$"
+)
 
 
 def _extract_simple_denom_or_arg(after: str) -> tuple[str, str]:
     """Classify the immediate operand after `/` or `Real.log`/`Real.sqrt`.
 
     Returns `("pos_lit", "")`, `("var", name)`, or `("complex", "")`.
-    Handles parenthesized and type-ascribed operands like `(n : ℝ)`, `(2 : ℝ)`, and `Real.exp t`.
+    Handles parenthesized and type-ascribed operands like `(n : ℝ)`, `(2 : ℝ)`, and pure `Real.exp t`.
+    Rejects compound expressions like `(Real.exp x - 1)` which can vanish!
     """
     s = after.lstrip()
     if re.match(rf"^{_POS_LIT}\b", s):
         return "pos_lit", ""
-    if re.match(r"^(?:Real\.exp|Nat\.factorial)\b", s):
+    if re.match(r"^(?:Real\.exp|Nat\.factorial)\s+(?:[^\W\d][\w']*|\([^()]+\)|[0-9]+)(?=\s*(?:$|[),;\]\}+*]|:=|≤|<=|≥|>=|=|≠|<|>|∧|∨|→|↔))", s):
         return "pos_lit", ""
     if s.startswith("("):
         # Extract balanced parenthesized group
@@ -366,7 +390,7 @@ def _extract_simple_denom_or_arg(after: str) -> tuple[str, str]:
                     break
             if re.match(rf"^{_POS_LIT}$", inner):
                 return "pos_lit", ""
-            if re.match(r"^(?:Real\.exp|Nat\.factorial)\b", inner):
+            if _PURE_POS_CALL_RE.fullmatch(inner):
                 return "pos_lit", ""
             if re.match(r"^[^\W\d][\w']*$", inner):
                 return "var", inner
@@ -379,15 +403,16 @@ def _extract_simple_denom_or_arg(after: str) -> tuple[str, str]:
 
 def _has_unguarded_div_in_spec(inspect_target: str, hyps_region: str) -> bool:
     """Detect division `/` where the denominator lacks a non-zero/positivity hypothesis."""
+    clean_hyps = _strip_negated_clauses(hyps_region)
     for m in re.finditer(r"(?<![/:\\])/(?![/\\-])", inspect_target):
         after = inspect_target[m.end() :]
         kind, name = _extract_simple_denom_or_arg(after)
         if kind == "pos_lit":
             continue
         if kind == "var":
-            if not _var_has_div_guard(name, hyps_region):
+            if not _var_has_div_guard(name, clean_hyps):
                 return True
-        elif not _DIV_GUARD_RE.search(hyps_region):
+        elif not _DIV_GUARD_RE.search(clean_hyps):
             return True
     return False
 
@@ -396,6 +421,7 @@ def _has_unguarded_real_fn(
     inspect_target: str, hyps_region: str, fn_name: str, strict_pos: bool
 ) -> bool:
     """Detect unguarded `Real.sqrt` / `Real.log` per argument variable when simple."""
+    clean_hyps = _strip_negated_clauses(hyps_region)
     fallback_re = _LOG_GUARD_RE if strict_pos else _SQRT_GUARD_RE
     var_checker = _var_has_pos_guard if strict_pos else _var_has_nonneg_guard
     for m in re.finditer(rf"\b{re.escape(fn_name)}\b", inspect_target):
@@ -404,9 +430,9 @@ def _has_unguarded_real_fn(
         if kind == "pos_lit":
             continue
         if kind == "var":
-            if not var_checker(name, hyps_region):
+            if not var_checker(name, clean_hyps):
                 return True
-        elif not fallback_re.search(hyps_region):
+        elif not fallback_re.search(clean_hyps):
             return True
     return False
 

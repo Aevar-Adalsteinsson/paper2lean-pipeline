@@ -12,8 +12,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
-import shutil
-import subprocess
 
 from .config import PipelineConfig
 from .ingest import _sanitize_lean_name, topological_sort
@@ -149,38 +147,35 @@ def _search_lean_explore_cli(
     packages: list[str],
     audit_log: list[str] | None = None,
 ) -> list[LibraryHit]:
-    """Invoke `lean-explore` CLI if installed locally (optional)."""
-    exe = shutil.which("lean-explore")
-    if not exe:
+    """Invoke `lean-explore` CLI if installed locally on explicit PATH (never Windows CWD)."""
+    import tempfile
+    from .verifier import _resolve_binary_on_explicit_path, _run_subprocess
+
+    exe_path = _resolve_binary_on_explicit_path("lean-explore", forbidden_root=Path.cwd())
+    if exe_path is None:
         return []
-    cmd = [exe, "search", _CITE_PREFIX_RE.sub("", query), "--json", "--limit", "5"]
+    clean_q = _CITE_PREFIX_RE.sub("", query).strip().lstrip("-").strip()
+    if not clean_q:
+        return []
+    cmd = [str(exe_path), "search", clean_q, "--json", "--limit", "5"]
     if packages:
         cmd.extend(["--packages", ",".join(packages)])
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-            check=False,
-        )
-    except (subprocess.TimeoutExpired, OSError) as exc:
+    rc, stdout_str, stderr_str = _run_subprocess(cmd, Path(tempfile.gettempdir()), timeout=15)
+    if rc == 124 or rc == 127:
         if audit_log is not None:
-            audit_log.append(f"Warning: lean-explore lookup failed for '{query}': {exc}")
+            audit_log.append(f"Warning: lean-explore lookup failed for '{query}': {stderr_str[:200]}")
         return []
 
-    if proc.returncode != 0 or not proc.stdout.strip():
-        if audit_log is not None and proc.returncode != 0:
+    if rc != 0 or not stdout_str.strip():
+        if audit_log is not None and rc != 0:
             audit_log.append(
-                f"Warning: lean-explore exited rc={proc.returncode} for '{query}': "
-                f"{proc.stderr.strip()[:200]}"
+                f"Warning: lean-explore exited rc={rc} for '{query}': "
+                f"{stderr_str.strip()[:200]}"
             )
         return []
 
     try:
-        payload = json.loads(proc.stdout)
+        payload = json.loads(stdout_str)
     except json.JSONDecodeError as exc:
         if audit_log is not None:
             audit_log.append(f"Warning: malformed lean-explore JSON for '{query}': {exc}")

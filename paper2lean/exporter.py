@@ -11,9 +11,31 @@ from typing import Any
 
 from .cleanup import BallooningFinding, BridgeWorkOrder
 from .config import PipelineConfig
-from .formalizer import safe_write_text
+from .formalizer import is_reparse_or_escape, is_symlink_or_junction, safe_write_text
 from .lean_syntax import split_declaration_head, strip_lean_comments
 from .models import AuditFinding, NodeKind, NodeStatus, PaperDAG, PaperNode, VerificationReport
+
+
+def _safe_ensure_dir(target_dir: Path, base_dir: Path | None = None) -> None:
+    """Create `target_dir` safely without traversing or creating through symlinks/junctions."""
+    if base_dir is not None:
+        if is_symlink_or_junction(base_dir):
+            raise ValueError(f"Refusing to create directory under symlink/junction: {base_dir}")
+        rel = target_dir.relative_to(base_dir)
+        cur = base_dir
+        for part in rel.parts:
+            nxt = cur / part
+            if is_reparse_or_escape(nxt, cur):
+                raise ValueError(f"Refusing to traverse or write through symlink/junction: {nxt}")
+            nxt.mkdir(exist_ok=True)
+            cur = nxt
+        return
+    # When no explicit workspace `base_dir` is provided, avoid rejecting OS-level root symlinks
+    # (such as macOS `/var -> /private/var` or `/tmp -> /private/tmp`) in `target_dir.parents`,
+    # while still refusing if `target_dir` itself is a symlink/junction.
+    if is_symlink_or_junction(target_dir):
+        raise ValueError(f"Refusing to write through symlink/junction: {target_dir}")
+    target_dir.mkdir(parents=True, exist_ok=True)
 
 
 def _escape_mermaid_label(text: str) -> str:
@@ -40,7 +62,7 @@ def _mermaid_node_id(lean_name: str, fallback: str) -> str:
 
 def export_blueprint_markdown(dag: PaperDAG, output_path: Path) -> Path:
     """Export a synchronized Markdown blueprint with a Mermaid dependency DAG."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    _safe_ensure_dir(output_path.parent)
     lines = [
         f"# Lean 4 Formalization Blueprint: {_escape_md_cell(dag.title)}",
         "",
@@ -105,7 +127,7 @@ def export_audit_report(
     output_path: Path,
 ) -> Path:
     """Emit AUDIT_REPORT.md documenting assumptions, cross-library lookups, escalations, and checks."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    _safe_ensure_dir(output_path.parent)
     lines = [
         f"# Audit Report: {_escape_md_cell(dag.title)}",
         "",
@@ -282,6 +304,36 @@ _UNICODE_TO_LATEX_MATH: dict[str, str] = {
     "₃": r"{}_{3}",
     "₄": r"{}_{4}",
     "₅": r"{}_{5}",
+    "₆": r"{}_{6}",
+    "₇": r"{}_{7}",
+    "₈": r"{}_{8}",
+    "₉": r"{}_{9}",
+    "²": r"{}^{2}",
+    "³": r"{}^{3}",
+    "ⁿ": r"{}^{n}",
+    "∞": r"\infty",
+    "∅": r"\emptyset",
+    "≈": r"\approx",
+    "≡": r"\equiv",
+    "⊂": r"\subset",
+    "⊃": r"\supset",
+    "⊕": r"\oplus",
+    "⊗": r"\otimes",
+    "‖": r"\|",
+    "⇒": r"\Rightarrow",
+    "⇔": r"\Leftrightarrow",
+    "Γ": r"\Gamma",
+    "Δ": r"\Delta",
+    "Θ": r"\Theta",
+    "Λ": r"\Lambda",
+    "Ξ": r"\Xi",
+    "Π": r"\Pi",
+    "Σ": r"\Sigma",
+    "Φ": r"\Phi",
+    "Ψ": r"\Psi",
+    "Ω": r"\Omega",
+    "«": "``",
+    "»": "''",
     "—": "---",
     "–": "--",
 }
@@ -300,6 +352,13 @@ _LATEX_TEXT_ESCAPES: dict[str, str] = {
 }
 
 
+def _ascii_safe_fallback(ch: str) -> str:
+    """Ensure any remaining non-ASCII character renders safely in ASCII pdflatex."""
+    if ord(ch) <= 127:
+        return ch
+    return rf"\texttt{{U+{ord(ch):04X}}}"
+
+
 def _escape_latex_text(text: str) -> str:
     """Escape arbitrary prose for pdflatex while rendering Unicode math symbols cleanly."""
     cleaned = re.sub(r"[\r\n]+", " ", text).strip()
@@ -307,11 +366,11 @@ def _escape_latex_text(text: str) -> str:
     for ch in cleaned:
         if ch in _UNICODE_TO_LATEX_MATH:
             repl = _UNICODE_TO_LATEX_MATH[ch]
-            out.append(repl if repl.startswith("-") else f"${repl}$")
+            out.append(repl if repl in {"---", "--", "``", "''"} else f"${repl}$")
         elif ch in _LATEX_TEXT_ESCAPES:
             out.append(_LATEX_TEXT_ESCAPES[ch])
         else:
-            out.append(ch)
+            out.append(_ascii_safe_fallback(ch))
     return "".join(out)
 
 
@@ -332,9 +391,12 @@ def _format_lean_inline(code: str) -> str:
         if ch in _UNICODE_TO_LATEX_MATH:
             _flush_tt()
             repl = _UNICODE_TO_LATEX_MATH[ch]
-            parts.append(repl if repl.startswith("-") else f"${repl}$")
+            parts.append(repl if repl in {"---", "--", "``", "''"} else f"${repl}$")
         elif ch in _LATEX_TEXT_ESCAPES:
             tt_buf.append(_LATEX_TEXT_ESCAPES[ch])
+        elif ord(ch) > 127:
+            _flush_tt()
+            parts.append(_ascii_safe_fallback(ch))
         else:
             tt_buf.append(ch)
     _flush_tt()
@@ -346,55 +408,129 @@ def _safe_latex_label(node_id: str) -> str:
     return f"p2l:{slug}"
 
 
+def _safe_truncate_latex(body: str, limit: int = 420) -> str:
+    """Truncate LaTeX text only at depth-0 prose boundaries outside math/braces."""
+    if len(body) <= limit:
+        return body
+    depth = 0
+    math_mode: str | None = None
+    last_safe = -1
+    i = 0
+    n = len(body)
+    while i < n and i <= limit:
+        if body[i] == "\\" and i + 1 < n:
+            nxt = body[i + 1]
+            if math_mode is None and nxt in {"(", "["}:
+                math_mode = r"\)" if nxt == "(" else r"\]"
+            elif math_mode in {r"\)", r"\]"} and body[i : i + 2] == math_mode:
+                math_mode = None
+            i += 2
+            continue
+        if body[i] == "$":
+            if i + 1 < n and body[i + 1] == "$":
+                math_mode = None if math_mode == "$$" else ("$$" if math_mode is None else math_mode)
+                i += 2
+                continue
+            math_mode = None if math_mode == "$" else ("$" if math_mode is None else math_mode)
+            i += 1
+            continue
+        if body[i] == "{":
+            depth += 1
+        elif body[i] == "}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and math_mode is None and body[i].isspace():
+            last_safe = i
+        i += 1
+    if last_safe > 40:
+        return body[:last_safe].rstrip(".,;:") + "..."
+    return body
+
+
 def _compact_statement_prose(node: PaperNode, known_node_ids: set[str] | None = None) -> str:
     """Return a concise, pdflatex-safe statement description for the companion document."""
     body = re.sub(r"\\(?:label|uses)\{[^}]*\}", "", node.latex_body or "").strip()
-    body = re.sub(r"\s+", " ", body)
+    # Flatten list environments into clean inline prose so truncation never splits \begin/\end
+    body = re.sub(r"\\(?:begin|end)\{(?:enumerate|itemize)\}(?:\[[^\]]*\])?", " ", body, flags=re.IGNORECASE)
+    body = re.sub(r"\\item(?:\[[^\]]*\])?\s*", " ; ", body, flags=re.IGNORECASE)
+    body = re.sub(r"\s+", " ", body).strip(" ;")
     if not body:
         return ""
-    if len(body) > 420:
-        cut = body[:420].rsplit(" ", 1)[0]
-        body = cut.rstrip(".,;:") + "..."
+    body = _safe_truncate_latex(body, 420)
 
     known = known_node_ids or set()
     ref_pat = re.compile(r"\\(?:eq|c|C|auto)?ref\{([^}]+)\}")
 
-    def _rewrite_ref(m: re.Match[str]) -> str:
+    def _rewrite_ref(m: re.Match[str], in_math_ctx: bool = False) -> str:
         target = m.group(1).strip()
         if target in known:
             return rf"\ref{{{_safe_latex_label(target)}}}"
+        if in_math_ctx:
+            safe_tok = re.sub(r"[^A-Za-z0-9_-]", "", target) or "ref"
+            return rf"\mathrm{{{safe_tok}}}"
         return _format_lean_inline(target)
 
-    # Preserve standard LaTeX math if already present; otherwise escape as plain prose
-    if "$" in body or r"\(" in body:
-        body = ref_pat.sub(_rewrite_ref, body)
+    # Preserve standard LaTeX math if already present; properly track $, $$, \(...\), \[...\]
+    if "$" in body or r"\(" in body or r"\[" in body:
         out: list[str] = []
-        in_math = False
+        math_mode: str | None = None
         i = 0
-        while i < len(body):
+        n = len(body)
+        while i < n:
+            # Handle `\ref{...}` / `\eqref{...}` with math-mode awareness
+            rm = ref_pat.match(body, i)
+            if rm:
+                out.append(_rewrite_ref(rm, in_math_ctx=(math_mode is not None)))
+                i = rm.end()
+                continue
             ch = body[i]
-            if ch == "$" and (i == 0 or body[i - 1] != "\\"):
-                in_math = not in_math
-                out.append(ch)
-            elif ch in _UNICODE_TO_LATEX_MATH:
+            if ch == "\\" and i + 1 < n:
+                nxt = body[i + 1]
+                if math_mode is None and nxt in {"(", "["}:
+                    math_mode = r"\)" if nxt == "(" else r"\]"
+                    out.append(body[i : i + 2])
+                    i += 2
+                    continue
+                if math_mode in {r"\)", r"\]"} and body[i : i + 2] == math_mode:
+                    math_mode = None
+                    out.append(body[i : i + 2])
+                    i += 2
+                    continue
+                out.append(body[i : i + 2])
+                i += 2
+                continue
+            if ch == "$":
+                if i + 1 < n and body[i + 1] == "$":
+                    math_mode = None if math_mode == "$$" else ("$$" if math_mode is None else math_mode)
+                    out.append("$$")
+                    i += 2
+                    continue
+                math_mode = None if math_mode == "$" else ("$" if math_mode is None else math_mode)
+                out.append("$")
+                i += 1
+                continue
+            if ch in _UNICODE_TO_LATEX_MATH:
                 repl = _UNICODE_TO_LATEX_MATH[ch]
-                out.append(repl if in_math or repl.startswith("-") else f"${repl}$")
-            elif not in_math and ch in {"#", "%", "&"} and (i == 0 or body[i - 1] != "\\"):
+                if math_mode is not None or repl in {"---", "--", "``", "''"}:
+                    out.append(repl)
+                else:
+                    out.append(f"${repl}$")
+            elif math_mode is None and ch in {"#", "%", "&"}:
                 out.append("\\" + ch)
+            elif ord(ch) > 127:
+                out.append(_ascii_safe_fallback(ch) if math_mode is None else "?")
             else:
                 out.append(ch)
             i += 1
-        if in_math:
-            out.append("$")
+        if math_mode is not None:
+            out.append(math_mode)
         return "".join(out)
 
-    # Even in plain prose without `$`, preserve `\ref{<known_node>}` as live hyperlinks
     if ref_pat.search(body):
         chunks: list[str] = []
         last = 0
         for m in ref_pat.finditer(body):
             chunks.append(_escape_latex_text(body[last : m.start()]))
-            chunks.append(_rewrite_ref(m))
+            chunks.append(_rewrite_ref(m, in_math_ctx=False))
             last = m.end()
         chunks.append(_escape_latex_text(body[last:]))
         return "".join(chunks)
@@ -633,7 +769,7 @@ def export_companion_latex(
     verification: VerificationReport | None = None,
 ) -> Path:
     """Export a short, precise companion LaTeX document (`proof_companion.tex`) explaining proof logic."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    _safe_ensure_dir(output_path.parent)
 
     lean_name_to_node: dict[str, PaperNode] = {}
     for nid in dag.topological_order:
@@ -751,7 +887,7 @@ def export_companion_latex(
         lines.extend([r"\section{Core Definitions (\texttt{Specs/Defs.lean})}", ""])
         for n in def_nodes:
             lbl = _safe_latex_label(n.id)
-            title_opt = _escape_latex_text(n.title) if n.title and n.title != n.id else ""
+            title_opt = _escape_latex_text(n.title).replace("]", "{]}") if n.title and n.title != n.id else ""
             header_opt = f"[{title_opt}]" if title_opt else ""
             lines.append(rf"\begin{{definition}}{header_opt}\label{{{lbl}}}")
             body_parts: list[str] = []
@@ -782,7 +918,7 @@ def export_companion_latex(
         for n in claim_nodes:
             env = env_for_kind.get(n.kind, "lemma")
             lbl = _safe_latex_label(n.id)
-            title_opt = _escape_latex_text(n.title) if n.title and n.title != n.id else ""
+            title_opt = _escape_latex_text(n.title).replace("]", "{]}") if n.title and n.title != n.id else ""
             header_opt = f"[{title_opt}]" if title_opt else ""
             lines.append(rf"\begin{{{env}}}{header_opt}\label{{{lbl}}}")
             claim_parts: list[str] = []
@@ -855,10 +991,21 @@ def export_companion_latex(
 
 
 def _yaml_quote(value: str) -> str:
-    """Safely double-quote a scalar string for YAML without external dependencies."""
+    """Safely double-quote a scalar string for YAML 1.2 (escapes all control chars via json.dumps)."""
     cleaned = re.sub(r"[\r\n]+", " ", value).strip()
-    escaped = cleaned.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    return json.dumps(cleaned, ensure_ascii=False)
+
+
+_NUMERIC_CELL_RE = re.compile(r"^-?\d+(?:\.\d+)?%?$")
+
+
+def _sanitize_csv_cell(val: object) -> object:
+    """Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, `\\t`, `\\r`) on non-numeric cells."""
+    if not isinstance(val, str) or not val:
+        return val
+    if val[0] in {"=", "+", "-", "@", "\t", "\r"} and not _NUMERIC_CELL_RE.fullmatch(val):
+        return "'" + val
+    return val
 
 
 def _csv_text(headers: list[str], rows: list[list[object]]) -> str:
@@ -866,7 +1013,7 @@ def _csv_text(headers: list[str], rows: list[list[object]]) -> str:
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(headers)
     for row in rows:
-        writer.writerow(row)
+        writer.writerow([_sanitize_csv_cell(cell) for cell in row])
     return buf.getvalue()
 
 
@@ -877,7 +1024,7 @@ def export_palomar_manifest(
     output_path: Path,
 ) -> Path:
     """Export a Palomar-registry-compatible `formalization.yaml` metadata & disclosure manifest."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    _safe_ensure_dir(output_path.parent)
     claims = [
         dag.nodes[nid]
         for nid in dag.topological_order
@@ -895,6 +1042,10 @@ def export_palomar_manifest(
         for diff in n.catalog.openly_stated_differences
     ]
     standing_faults = [f for f in dag.known_faults if not f.repaired]
+    ai_assisted = (
+        config.prover_backend != "symbolic_only"
+        or any(n.proved_by_tier.startswith("Tier2:") for n in claims)
+    )
 
     lines: list[str] = [
         "# Palomar-compatible Lean 4 formalization manifest (auto-generated by paper2lean)",
@@ -918,14 +1069,14 @@ def export_palomar_manifest(
     lines.append("  kernels:")
     if kernels:
         for kname, kverdict in sorted(kernels.items()):
-            lines.append(f"    {kname}: {_yaml_quote(kverdict)}")
+            lines.append(f"    {_yaml_quote(kname)}: {_yaml_quote(kverdict)}")
     else:
-        lines.append("    lean4_primary: \"not_run\"")
+        lines.append('    "lean4_primary": "not_run"')
 
     lines.extend(
         [
             "disclosures:",
-            f"  ai_assisted: true",
+            f"  ai_assisted: {'true' if ai_assisted else 'false'}",
             f"  prover_backend: {_yaml_quote(config.prover_backend)}",
             f"  definitions_count: {len(defs)}",
             f"  claims_count: {len(claims)}",
@@ -981,7 +1132,7 @@ def export_golden_library_bundle(
 
     # 2. `pinnacles/results.csv`, `pinnacles/axioms.csv`, `pinnacles/openly-stated-differences.csv`
     pinnacles_dir = workspace_dir / "pinnacles"
-    pinnacles_dir.mkdir(parents=True, exist_ok=True)
+    _safe_ensure_dir(pinnacles_dir, workspace_dir)
     axioms_str = ";".join(verification.axioms_used) if (verification and verification.axioms_used) else ""
     result_rows: list[list[object]] = []
     axiom_rows: list[list[object]] = []
@@ -992,7 +1143,9 @@ def export_golden_library_bundle(
         if n.kind == NodeKind.ASSUMPTION:
             continue
         spec_file = "Specs/Defs.lean" if n.kind == NodeKind.DEFINITION else "Specs/Challenge.lean"
-        proof_file = "" if n.kind == NodeKind.DEFINITION else "Proofs/Solution.lean"
+        proof_file = (
+            "" if (n.kind == NodeKind.DEFINITION or n.is_conjecture) else "Proofs/Solution.lean"
+        )
         list_bucket = "finished" if n.proof_credited else "needs_attention"
         result_rows.append(
             [
@@ -1063,7 +1216,7 @@ def export_golden_library_bundle(
 
     # 3. `audit/known-faults.csv`, `audit/ballooning-scan.csv`, `audit/bridge-work-orders.csv`, `audit/decision_cards.json`
     audit_dir = workspace_dir / "audit"
-    audit_dir.mkdir(parents=True, exist_ok=True)
+    _safe_ensure_dir(audit_dir, workspace_dir)
     fault_rows = [
         [
             f.node_id,
@@ -1142,7 +1295,7 @@ def export_golden_library_bundle(
 
     # 4. `english/readbacks.md` (Lean-to-English semantic readback archive)
     english_dir = workspace_dir / "english"
-    english_dir.mkdir(parents=True, exist_ok=True)
+    _safe_ensure_dir(english_dir, workspace_dir)
     rb_lines = [
         f"# Semantic Readbacks: {_escape_md_cell(dag.title)}",
         "",
@@ -1175,7 +1328,7 @@ def export_golden_library_bundle(
 
     # 5. `docs/conventions.md`
     docs_dir = workspace_dir / "docs"
-    docs_dir.mkdir(parents=True, exist_ok=True)
+    _safe_ensure_dir(docs_dir, workspace_dir)
     conv_lines = [
         f"# Conventions: {_escape_md_cell(dag.title)}",
         "",

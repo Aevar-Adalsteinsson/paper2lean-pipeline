@@ -19,12 +19,14 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import tomllib
 
-from .config import PipelineConfig
+from .config import PipelineConfig, _ALLOWED_EXTRA_KERNEL_NAMES, validate_extra_kernel_argv
 from .formalizer import (
     _sha256_file,
     compute_specs_digests,
@@ -672,8 +674,37 @@ def _check_lake_dir_safe(project_dir: Path) -> list[str]:
                     violations.append(
                         f"UNEXPECTED_LAKE_DIR: unexpected directory `.lake/{entry.name}` rejected."
                     )
+                elif entry.is_file() and entry.name.lower().endswith(".lean"):
+                    violations.append(
+                        f"UNEXPECTED_LAKE_LEAN_FILE: unexpected Lean file `.lake/{entry.name}` rejected."
+                    )
         except OSError as exc:
             violations.append(f"LAKE_DIR_READ_ERROR: {exc}")
+        for sub_clean in ("cache", "config"):
+            sub_p = lake_dir / sub_clean
+            if sub_p.is_dir() and not is_reparse_or_escape(sub_p, lake_dir):
+                for dp_str, dnames, fnames in os.walk(sub_p, followlinks=False):
+                    dp = Path(dp_str)
+                    kept_d: list[str] = []
+                    for d in sorted(dnames):
+                        cand_d = dp / d
+                        if is_reparse_or_escape(cand_d, dp):
+                            violations.append(
+                                f"FORBIDDEN_SYMLINK: `.lake/{cand_d.relative_to(lake_dir)}` must not be a symlink/junction."
+                            )
+                        else:
+                            kept_d.append(d)
+                    dnames[:] = kept_d
+                    for fn in sorted(fnames):
+                        fp = dp / fn
+                        if is_symlink_or_junction(fp):
+                            violations.append(
+                                f"FORBIDDEN_SYMLINK: `.lake/{fp.relative_to(lake_dir)}` must not be a symlink."
+                            )
+                        elif fn.lower().endswith(".lean"):
+                            violations.append(
+                                f"UNEXPECTED_LAKE_LEAN_FILE: unexpected Lean file `.lake/{fp.relative_to(lake_dir)}` rejected."
+                            )
         comp_script = lake_dir / "p2l_exports" / "_native_comparator.lean"
         if is_reparse_or_escape(comp_script, lake_dir / "p2l_exports"):
             violations.append(
@@ -780,11 +811,11 @@ def _scan_dir_for_reparse_points(root_dir: Path, label_prefix: str) -> list[str]
     return violations
 
 
-def _collect_local_require_dep_dirs(project_dir: Path) -> list[Path]:
-    """Recursively collect resolved external local `path` `[[require]]` dependency roots."""
+def _collect_local_require_dep_map(project_dir: Path) -> dict[str, Path]:
+    """Recursively collect `{require_name: resolved_dir}` for external local `path` `[[require]]` deps."""
     proj_resolved = project_dir.resolve()
     visited: set[Path] = set()
-    ordered: list[Path] = []
+    by_name: dict[str, Path] = {}
 
     def _walk_toml(pkg_dir: Path) -> None:
         lf = pkg_dir / "lakefile.toml"
@@ -800,8 +831,14 @@ def _collect_local_require_dep_dirs(project_dir: Path) -> list[Path]:
         for req in reqs:
             if not isinstance(req, dict):
                 continue
+            rname = req.get("name")
             rpath = req.get("path")
-            if not isinstance(rpath, str) or not rpath.strip():
+            if (
+                not _is_safe_lake_token(rname)
+                or str(rname).lower() == "mathlib"
+                or not isinstance(rpath, str)
+                or not rpath.strip()
+            ):
                 continue
             raw_p = Path(rpath)
             dep_path = (pkg_dir / raw_p) if not raw_p.is_absolute() else raw_p
@@ -813,14 +850,21 @@ def _collect_local_require_dep_dirs(project_dir: Path) -> list[Path]:
                 continue
             if dep_resolved == proj_resolved or dep_resolved.is_relative_to(proj_resolved):
                 continue
-            if dep_resolved in visited or not dep_resolved.is_dir():
+            if not dep_resolved.is_dir():
+                continue
+            by_name.setdefault(str(rname), dep_resolved)
+            if dep_resolved in visited:
                 continue
             visited.add(dep_resolved)
-            ordered.append(dep_resolved)
             _walk_toml(dep_resolved)
 
     _walk_toml(project_dir)
-    return ordered
+    return by_name
+
+
+def _collect_local_require_dep_dirs(project_dir: Path) -> list[Path]:
+    """Recursively collect deduplicated resolved external local `path` `[[require]]` dependency roots."""
+    return list(dict.fromkeys(_collect_local_require_dep_map(project_dir).values()))
 
 
 def _purge_build_dir_safely(build_dir: Path, label: str) -> list[str]:
@@ -887,12 +931,72 @@ def _discover_local_lean_modules(project_dir: Path) -> list[str]:
     return mods
 
 
-def _lake_cmd(config: PipelineConfig, *args: str) -> list[str]:
+def _lake_cmd(
+    config: PipelineConfig,
+    *args: str,
+    forbidden_root: Path | None = None,
+    allow_mock_fallback: bool = False,
+) -> list[str]:
+    """Build a fully-qualified `elan run <toolchain> lake ...` or `lake ...` command from explicit PATH.
+
+    Never returns bare `elan`/`lake` on real runs (prevents Windows CWD binary hijack when verifying
+    an untrusted workspace). `allow_mock_fallback=True` is reserved strictly for unit tests that
+    monkeypatch `subprocess.run` on CI hosts without Lean installed.
+    """
     if not is_official_lean_toolchain(config.lean_toolchain):
         raise ValueError(f"Refusing non-official lean_toolchain: {config.lean_toolchain!r}")
-    if shutil.which("elan"):
-        return ["elan", "run", config.lean_toolchain, "lake", *args]
-    return ["lake", *args]
+    elan_bin = _resolve_binary_on_explicit_path("elan", forbidden_root)
+    if elan_bin is not None:
+        return [str(elan_bin), "run", config.lean_toolchain, "lake", *args]
+    lake_bin = _resolve_binary_on_explicit_path("lake", forbidden_root)
+    if lake_bin is not None:
+        return [str(lake_bin), *args]
+    if allow_mock_fallback:
+        return ["lake", *args]
+    raise FileNotFoundError(
+        "Neither `elan` nor `lake` found on explicit PATH (CWD/workspace binaries are ignored)."
+    )
+
+
+def _resolve_bwrap_binary(forbidden_root: Path | None = None) -> Path | None:
+    """Resolve Linux `bwrap` strictly from explicit absolute PATH (never Windows, never CWD/workspace)."""
+    if os.name == "nt":
+        return None
+    raw = os.environ.get("COMPARATOR_BWRAP", "bwrap").strip()
+    if not raw:
+        return None
+    if "/" in raw or "\\" in raw or ":" in raw:
+        p = Path(raw)
+        if not p.is_absolute() or not p.is_file() or not os.access(p, os.X_OK):
+            return None
+        try:
+            p_res = p.resolve()
+            if forbidden_root is not None:
+                f_res = forbidden_root.resolve()
+                if p_res == f_res or p_res.is_relative_to(f_res):
+                    return None
+        except OSError:
+            return None
+        return p
+    return _resolve_binary_on_explicit_path(raw, forbidden_root=forbidden_root)
+
+
+def _resolve_cli_executable(
+    exe: str,
+    forbidden_root: Path | None = None,
+    allow_mock_fallback: bool = False,
+) -> str:
+    """Resolve a bare `cli_command[0]` strictly from explicit PATH (never Windows CWD/workspace)."""
+    if "/" in exe or "\\" in exe or ":" in exe:
+        return exe
+    resolved = _resolve_binary_on_explicit_path(exe, forbidden_root=forbidden_root)
+    if resolved is not None:
+        return str(resolved)
+    if allow_mock_fallback:
+        return exe
+    raise FileNotFoundError(
+        f"Configured CLI executable `{exe}` not found on explicit PATH (CWD/workspace binaries are ignored)."
+    )
 
 
 def _maybe_sandbox_cmd(
@@ -900,21 +1004,29 @@ def _maybe_sandbox_cmd(
     project_dir: Path,
     use_bwrap: bool,
     writable_local_deps: bool = False,
+    ro_lake: bool = False,
 ) -> list[str]:
     """Wrap command in Linux `bwrap` (read-only root, project_dir, & `.lake/packages`, writable `.lake`, no network).
 
     Set `writable_local_deps=True` ONLY for `lake build` invocations that need to compile audited
     local `path` `[[require]]` dependencies; read-only probes/checkers keep `<dep>/.lake` read-only.
+    Set `ro_lake=True` for read-only checkers/external kernels so `.lake` is mounted `--ro-bind`.
     """
     if not use_bwrap:
         return cmd
     lake_viols = _check_lake_dir_safe(project_dir)
     if lake_viols:
         raise ValueError(f"Refusing to sandbox unsafe `.lake` directory: {'; '.join(lake_viols)}")
-    bwrap = shutil.which(os.environ.get("COMPARATOR_BWRAP", "bwrap")) or "bwrap"
+    bwrap_path = _resolve_bwrap_binary(project_dir)
+    if bwrap_path is None:
+        raise FileNotFoundError(
+            "Linux `bwrap` not found on explicit PATH (CWD/workspace binaries are ignored)."
+        )
+    bwrap = str(bwrap_path)
     proj_resolved = str(project_dir.resolve())
     lake_dir = str((project_dir / ".lake").resolve())
     packages_dir = project_dir / ".lake" / "packages"
+    lake_bind_flag = "--ro-bind" if ro_lake else "--bind"
     bwrap_args = [
         bwrap,
         "--ro-bind",
@@ -929,7 +1041,7 @@ def _maybe_sandbox_cmd(
         "--ro-bind",
         proj_resolved,
         proj_resolved,
-        "--bind",
+        lake_bind_flag,
         lake_dir,
         lake_dir,
     ]
@@ -957,36 +1069,163 @@ def _maybe_sandbox_cmd(
     return bwrap_args
 
 
-def _run_subprocess(cmd: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
+def _run_subprocess(
+    cmd: list[str],
+    cwd: Path,
+    timeout: int,
+    stdin_text: str | None = None,
+) -> tuple[int, str, str]:
+    popen_kwargs: dict = {
+        "cwd": cwd,
+        "stdin": subprocess.PIPE if stdin_text is not None else None,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
     try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        proc = subprocess.Popen(cmd, **popen_kwargs)
     except OSError as exc:
         return 127, "", f"Failed to execute {' '.join(cmd)}: {exc}"
     try:
-        out, err = proc.communicate(timeout=timeout)
+        out, err = proc.communicate(input=stdin_text, timeout=timeout)
         return proc.returncode or 0, out, err
     except subprocess.TimeoutExpired:
         if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                capture_output=True,
-                check=False,
+            taskkill_exe = (
+                Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
             )
+            if taskkill_exe.is_file():
+                subprocess.run(
+                    [str(taskkill_exe), "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    check=False,
+                )
+            else:
+                proc.kill()
         else:
-            proc.kill()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
         try:
             proc.communicate(timeout=5)
         except Exception:
             pass
         return 124, "", f"Command timed out after {timeout}s: {' '.join(cmd)}"
+
+
+def _resolve_toolchain_bin_dir(config: PipelineConfig, forbidden_root: Path) -> Path | None:
+    """Resolve `<lean-sysroot>/bin` for the configured official toolchain (outside `forbidden_root`)."""
+    if not is_official_lean_toolchain(config.lean_toolchain):
+        return None
+    elan_bin = _resolve_binary_on_explicit_path("elan", forbidden_root)
+    if elan_bin is not None:
+        cmd = [str(elan_bin), "run", config.lean_toolchain, "lean", "--print-prefix"]
+    else:
+        lean_bin = _resolve_binary_on_explicit_path("lean", forbidden_root)
+        if lean_bin is None:
+            return None
+        cmd = [str(lean_bin), "--print-prefix"]
+    rc, out, _err = _run_subprocess(cmd, Path(tempfile.gettempdir()), timeout=30)
+    if rc != 0 or not out.strip():
+        return None
+    prefix_line = out.strip().splitlines()[-1].strip()
+    bin_dir = Path(prefix_line) / "bin"
+    if not bin_dir.is_absolute() or not bin_dir.is_dir():
+        return None
+    try:
+        bin_res = bin_dir.resolve()
+        forbidden_res = forbidden_root.resolve()
+    except OSError:
+        return None
+    if bin_res == forbidden_res or bin_res.is_relative_to(forbidden_res):
+        return None
+    return bin_res
+
+
+def _resolve_binary_on_explicit_path(
+    exe_name: str,
+    forbidden_root: Path | None = None,
+    extra_search_dirs: tuple[Path, ...] = (),
+) -> Path | None:
+    """Resolve `exe_name` strictly from `extra_search_dirs` (e.g. toolchain sysroot bin) + explicit
+    absolute `PATH` directories (never Windows CWD or workspace).
+
+    Returns the un-dereferenced candidate path so multicall proxy symlinks (like `~/.elan/bin/leanchecker`)
+    preserve `argv[0]` dispatch, while still verifying its resolved target lies outside `forbidden_root`.
+    """
+    raw_path = os.environ.get("PATH", "")
+    if os.name == "nt":
+        pathext = [
+            ext.lower() for ext in os.environ.get("PATHEXT", ".EXE;.CMD;.BAT").split(";") if ext
+        ]
+        if any(exe_name.lower().endswith(e) for e in pathext):
+            candidates = [exe_name]
+        else:
+            candidates = [exe_name + e for e in pathext]
+    else:
+        candidates = [exe_name]
+    forbidden_res = forbidden_root.resolve() if forbidden_root is not None else None
+
+    search_dirs: list[Path] = [d for d in extra_search_dirs if d is not None]
+    for entry in raw_path.split(os.pathsep):
+        entry = entry.strip().strip('"')
+        if not entry or entry == ".":
+            continue
+        search_dirs.append(Path(entry))
+
+    for dir_p in search_dirs:
+        if not dir_p.is_absolute() or not dir_p.is_dir():
+            continue
+        try:
+            dir_res = dir_p.resolve()
+        except OSError:
+            continue
+        if forbidden_res is not None and (
+            dir_res == forbidden_res or dir_res.is_relative_to(forbidden_res)
+        ):
+            continue
+        for cname in candidates:
+            cand = dir_p / cname
+            if cand.is_file() and os.access(cand, os.X_OK):
+                try:
+                    cand_res = cand.resolve()
+                except OSError:
+                    continue
+                if forbidden_res is None or (
+                    cand_res != forbidden_res and not cand_res.is_relative_to(forbidden_res)
+                ):
+                    return cand
+    return None
+
+
+def _is_safe_workspace_rel_file(proj_resolved: Path, rel_str: str) -> bool:
+    """Verify `rel_str` is a regular file inside `proj_resolved` with zero symlink/junction ancestors."""
+    rel_p = Path(rel_str)
+    if (
+        not rel_p.parts
+        or rel_str.startswith(("/", "\\"))
+        or rel_p.is_absolute()
+        or bool(rel_p.drive)
+        or ":" in rel_str
+        or ".." in rel_p.parts
+    ):
+        return False
+    cur = proj_resolved
+    for part in rel_p.parts:
+        nxt = cur / part
+        if is_reparse_or_escape(nxt, cur):
+            return False
+        cur = nxt
+    try:
+        cur_res = cur.resolve()
+    except OSError:
+        return False
+    return cur_res.is_relative_to(proj_resolved) and cur.is_file()
 
 
 def _parse_last_json_object(stdout: str) -> dict:
@@ -1023,7 +1262,17 @@ def _parse_last_json_object(stdout: str) -> dict:
 _ALLOWED_LAKEFILE_TOP_KEYS: frozenset[str] = frozenset(
     {"name", "version", "defaultTargets", "leanOptions", "lean_lib", "require"}
 )
-_SAFE_LAKE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_SAFE_LAKE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+
+
+def _is_safe_lake_token(val: object) -> bool:
+    """Reject empty, leading-dash, `.`/`..`, and embedded `..` tokens in Lake names/revs."""
+    return (
+        isinstance(val, str)
+        and bool(_SAFE_LAKE_TOKEN_RE.fullmatch(val))
+        and ".." not in val
+        and val not in {".", ".."}
+    )
 
 
 def _audit_local_dep_package(
@@ -1098,23 +1347,23 @@ def _audit_local_dep_package(
                     f"DISALLOWED_REQUIRE_LIB_KEYS: `{dep_name}` `[[lean_lib]]` specifies {bad_lib_keys}."
                 )
             lname = lib.get("name")
-            if isinstance(lname, str) and lname.split(".")[0].lower() in {"specs", "proofs"}:
+            if isinstance(lname, str) and lname.split(".")[0].lower() in {"specs", "proofs", "mathlib"}:
                 errs.append(
-                    f"DISALLOWED_REQUIRE_LIB_NAME: `{dep_name}` library `{lname}` collides with workspace `Specs`/`Proofs`."
+                    f"DISALLOWED_REQUIRE_LIB_NAME: `{dep_name}` library `{lname}` collides with reserved `Specs`/`Proofs`/`Mathlib`."
                 )
             roots = lib.get("roots")
             if isinstance(roots, list):
                 for r in roots:
-                    if isinstance(r, str) and r.split(".")[0].lower() in {"specs", "proofs"}:
+                    if isinstance(r, str) and r.split(".")[0].lower() in {"specs", "proofs", "mathlib"}:
                         errs.append(
-                            f"DISALLOWED_REQUIRE_LIB_ROOT: `{dep_name}` root `{r}` collides with workspace `Specs`/`Proofs`."
+                            f"DISALLOWED_REQUIRE_LIB_ROOT: `{dep_name}` root `{r}` collides with reserved `Specs`/`Proofs`/`Mathlib`."
                         )
             globs = lib.get("globs")
             if isinstance(globs, list):
                 for g in globs:
-                    if isinstance(g, str) and g.split(".")[0].lower() in {"specs", "proofs"}:
+                    if isinstance(g, str) and g.split(".")[0].lower() in {"specs", "proofs", "mathlib"}:
                         errs.append(
-                            f"DISALLOWED_REQUIRE_LIB_GLOB: `{dep_name}` glob `{g}` collides with workspace `Specs`/`Proofs`."
+                            f"DISALLOWED_REQUIRE_LIB_GLOB: `{dep_name}` glob `{g}` collides with reserved `Specs`/`Proofs`/`Mathlib`."
                         )
 
     dep_reqs = dep_raw.get("require")
@@ -1129,9 +1378,13 @@ def _audit_local_dep_package(
                 sname = sub_req.get("name")
                 skeys = set(sub_req.keys())
                 if sname == "mathlib":
-                    if skeys != {"name", "scope", "rev"} or sub_req.get("scope") != "leanprover-community":
+                    if (
+                        skeys != {"name", "scope", "rev"}
+                        or sub_req.get("scope") != "leanprover-community"
+                        or not _is_safe_lake_token(sub_req.get("rev"))
+                    ):
                         errs.append(f"UNTRUSTED_REQUIRE_NESTED: `{dep_name}` has unsafe mathlib require.")
-                elif isinstance(sname, str) and skeys == {"name", "path"} and isinstance(sub_req.get("path"), str):
+                elif _is_safe_lake_token(sname) and skeys == {"name", "path"} and isinstance(sub_req.get("path"), str):
                     sp = Path(sub_req["path"])
                     sub_dir = (dep_resolved / sp) if not sp.is_absolute() else sp
                     if is_symlink_or_junction(sub_dir):
@@ -1142,6 +1395,12 @@ def _audit_local_dep_package(
                         )
                 else:
                     errs.append(f"DISALLOWED_REQUIRE_NESTED: `{dep_name}` specifies disallowed require `{sname!r}`.")
+
+    # Validate nested `<dep>/lake-manifest.json` if present (Lake reads it when resolving transitive deps)
+    dep_manifest = dep_resolved / "lake-manifest.json"
+    if dep_manifest.exists() or is_symlink_or_junction(dep_manifest):
+        for mf_err in _validate_lake_manifest_json(dep_resolved):
+            errs.append(f"DEP_MANIFEST({dep_name}): {mf_err}")
 
     # Audit every `.lean` source file in the local dependency (excluding `.lake/`) and reject symlinks
     for dirpath_str, dirnames, filenames in os.walk(dep_resolved, followlinks=False):
@@ -1254,7 +1513,7 @@ def _validate_lakefile_toml(project_dir: Path) -> list[str]:
                     errs.append("INVALID_LAKEFILE_REQUIRE: each `[[require]]` entry must be a table.")
                     continue
                 rname = req.get("name")
-                if not isinstance(rname, str) or not _SAFE_LAKE_TOKEN_RE.fullmatch(rname):
+                if not _is_safe_lake_token(rname):
                     errs.append(f"INVALID_LAKEFILE_REQUIRE_NAME: {rname!r}")
                     continue
                 rkeys = set(req.keys())
@@ -1263,7 +1522,7 @@ def _validate_lakefile_toml(project_dir: Path) -> list[str]:
                         errs.append(f"DISALLOWED_MATHLIB_REQUIRE_KEYS: {sorted(rkeys)}")
                     elif req.get("scope") != "leanprover-community":
                         errs.append(f"UNTRUSTED_MATHLIB_SCOPE: {req.get('scope')!r}")
-                    elif not isinstance(req.get("rev"), str) or not _SAFE_LAKE_TOKEN_RE.fullmatch(req["rev"]):
+                    elif not _is_safe_lake_token(req.get("rev")):
                         errs.append(f"INVALID_MATHLIB_REV: {req.get('rev')!r}")
                 else:
                     if rname.lower() in _DISALLOWED_EXTRA_IMPORT_ROOTS_LOWER:
@@ -1298,6 +1557,179 @@ def _validate_lakefile_toml(project_dir: Path) -> list[str]:
                             )
                         else:
                             errs.extend(_audit_local_dep_package(dep_resolved, rname, set(), project_dir))
+    return errs
+
+
+_GIT_MANIFEST_URL_RE = re.compile(
+    r"^https://github\.com/(?:leanprover-community|leanprover)/[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\.git)?$"
+)
+_GIT_REV_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _validate_lake_manifest_json(project_dir: Path) -> list[str]:
+    """Fail-closed validation of `lake-manifest.json` against `lakefile.toml` (prevents redirecting
+    a clean package or `mathlib` to `.lake/packages/evil/lakefile.lean` or an attacker git URL)."""
+    errs: list[str] = []
+    mp = project_dir / "lake-manifest.json"
+    if is_reparse_or_escape(mp, project_dir) or not mp.is_file():
+        return ["MISSING_OR_UNSAFE_LAKE_MANIFEST: `lake-manifest.json` must be a regular non-symlink file."]
+    try:
+        raw = json.loads(mp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"MALFORMED_LAKE_MANIFEST: {exc}"]
+    if not isinstance(raw, dict):
+        return ["MALFORMED_LAKE_MANIFEST: root must be a JSON object."]
+
+    lake_dir = raw.get("lakeDir")
+    if lake_dir != ".lake":
+        errs.append(f"DISALLOWED_MANIFEST_LAKE_DIR: expected `.lake`, got {lake_dir!r}.")
+    pkgs_dir = raw.get("packagesDir")
+    if pkgs_dir != ".lake/packages":
+        errs.append(f"DISALLOWED_MANIFEST_PACKAGES_DIR: expected `.lake/packages`, got {pkgs_dir!r}.")
+    pkgs = raw.get("packages")
+    if not isinstance(pkgs, list):
+        return [*errs, "MALFORMED_LAKE_MANIFEST: `packages` must be a JSON array."]
+
+    # Cross-check manifest entries against `lakefile.toml`'s audited `[[require]]` declarations
+    lf = project_dir / "lakefile.toml"
+    has_mathlib = False
+    has_any_require = False
+    if lf.is_file() and not is_reparse_or_escape(lf, project_dir):
+        try:
+            lf_raw = tomllib.loads(lf.read_text(encoding="utf-8"))
+            reqs = lf_raw.get("require") if isinstance(lf_raw, dict) else None
+            if isinstance(reqs, list) and reqs:
+                has_any_require = True
+                has_mathlib = any(isinstance(r, dict) and r.get("name") == "mathlib" for r in reqs)
+        except (OSError, tomllib.TOMLDecodeError):
+            errs.append("MALFORMED_LAKEFILE_TOML: cannot cross-check `lake-manifest.json`.")
+            return errs
+
+    if not has_any_require:
+        if pkgs:
+            errs.append(
+                f"UNEXPECTED_MANIFEST_PACKAGES: `lakefile.toml` has no `[[require]]` but "
+                f"`lake-manifest.json` declares {len(pkgs)} package(s)."
+            )
+        return errs
+
+    proj_resolved = project_dir.resolve()
+    audited_local_by_name = _collect_local_require_dep_map(project_dir)
+
+    for idx, entry in enumerate(pkgs):
+        if not isinstance(entry, dict):
+            errs.append(f"MALFORMED_MANIFEST_PACKAGE: entry #{idx} is not an object.")
+            continue
+        ptype = entry.get("type")
+        pname = entry.get("name")
+        if not _is_safe_lake_token(pname):
+            errs.append(f"INVALID_MANIFEST_PACKAGE_NAME: entry #{idx} has unsafe name {pname!r}.")
+            continue
+        pname_str = str(pname)
+        cfg_file = entry.get("configFile")
+        if not isinstance(cfg_file, str) or "/" in cfg_file or "\\" in cfg_file or ":" in cfg_file:
+            errs.append(f"UNSAFE_MANIFEST_CONFIG_FILE: package `{pname_str}` has unsafe configFile {cfg_file!r}.")
+            continue
+        sub_dir = entry.get("subDir")
+        if sub_dir is not None:
+            errs.append(f"UNSAFE_MANIFEST_SUBDIR: package `{pname_str}` may not redirect via subDir {sub_dir!r}.")
+            continue
+        manifest_file = entry.get("manifestFile")
+        if manifest_file is not None and manifest_file != "lake-manifest.json":
+            errs.append(
+                f"UNSAFE_MANIFEST_NESTED_FILE: package `{pname_str}` has unexpected manifestFile {manifest_file!r}."
+            )
+            continue
+
+        if ptype == "path":
+            if pname_str.lower() == "mathlib":
+                errs.append("DISALLOWED_MANIFEST_MATHLIB_PATH: `mathlib` cannot be redirected to a local path.")
+                continue
+            if cfg_file != "lakefile.toml":
+                errs.append(
+                    f"ROGUE_MANIFEST_PATH_CONFIG: local path package `{pname_str}` must use `lakefile.toml`, got {cfg_file!r}."
+                )
+                continue
+            pdir = entry.get("dir")
+            if not isinstance(pdir, str) or not pdir.strip():
+                errs.append(f"INVALID_MANIFEST_PATH_DIR: package `{pname_str}` missing `dir`.")
+                continue
+            raw_p = Path(pdir)
+            cand_dir = (project_dir / raw_p) if not raw_p.is_absolute() else raw_p
+            if is_symlink_or_junction(cand_dir):
+                errs.append(f"FORBIDDEN_SYMLINK: manifest path package `{pname_str}` points to symlink/junction.")
+                continue
+            try:
+                cand_res = cand_dir.resolve()
+            except OSError as exc:
+                errs.append(f"UNRESOLVABLE_MANIFEST_PATH: package `{pname_str}` ({exc}).")
+                continue
+            if cand_res == proj_resolved or cand_res.is_relative_to(proj_resolved):
+                errs.append(
+                    f"UNSAFE_MANIFEST_PATH_DIR: package `{pname_str}` dir `{pdir}` points inside workspace/\\.lake."
+                )
+                continue
+            expected_dir = audited_local_by_name.get(pname_str)
+            if expected_dir is None or cand_res != expected_dir:
+                errs.append(
+                    f"UNAUDITED_MANIFEST_PATH_DIR: package `{pname_str}` dir `{pdir}` does not match declared local require."
+                )
+        elif ptype == "git":
+            if not has_mathlib:
+                errs.append(
+                    f"DISALLOWED_MANIFEST_GIT_PACKAGE: git package `{pname_str}` is forbidden when `mathlib` is not required."
+                )
+                continue
+            if pname_str in audited_local_by_name:
+                errs.append(
+                    f"HIJACKED_LOCAL_REQUIRE_AS_GIT: local path require `{pname_str}` cannot be replaced by a git package."
+                )
+                continue
+            if pname_str != "mathlib" and entry.get("inherited") is not True:
+                errs.append(
+                    f"DISALLOWED_DIRECT_GIT_PACKAGE: non-mathlib git package `{pname_str}` must be inherited from mathlib."
+                )
+                continue
+            if cfg_file not in {"lakefile.toml", "lakefile.lean"}:
+                errs.append(
+                    f"UNSAFE_MANIFEST_GIT_CONFIG: git package `{pname_str}` has disallowed configFile {cfg_file!r}."
+                )
+                continue
+            url = entry.get("url")
+            if (
+                not isinstance(url, str)
+                or ".." in url
+                or not _GIT_MANIFEST_URL_RE.fullmatch(url)
+            ):
+                errs.append(
+                    f"UNTRUSTED_MANIFEST_GIT_URL: git package `{pname_str}` has disallowed url {url!r}."
+                )
+                continue
+            rev = entry.get("rev")
+            if not isinstance(rev, str) or not _GIT_REV_SHA_RE.fullmatch(rev):
+                errs.append(
+                    f"INVALID_MANIFEST_GIT_REV: git package `{pname_str}` must pin a 40-hex commit SHA, got {rev!r}."
+                )
+        else:
+            errs.append(f"DISALLOWED_MANIFEST_PACKAGE_TYPE: package `{pname_str}` has unsupported type {ptype!r}.")
+    return errs
+
+
+def _validate_workspace_lake_config(project_dir: Path, require_files: bool = False) -> list[str]:
+    """Single authoritative pre-Lake security gate used before every `lake` invocation."""
+    errs: list[str] = []
+    if (project_dir / "lakefile.lean").exists() or is_symlink_or_junction(project_dir / "lakefile.lean"):
+        errs.append("ROGUE_LAKEFILE_LEAN: refusing Lake execution while `lakefile.lean` exists.")
+    tc_err = verify_workspace_toolchain_file(project_dir)
+    if tc_err:
+        errs.append(tc_err)
+    errs.extend(_check_lake_dir_safe(project_dir))
+    lf = project_dir / "lakefile.toml"
+    if require_files or lf.exists() or is_symlink_or_junction(lf):
+        errs.extend(_validate_lakefile_toml(project_dir))
+    mf = project_dir / "lake-manifest.json"
+    if require_files or mf.exists() or is_symlink_or_junction(mf):
+        errs.extend(_validate_lake_manifest_json(project_dir))
     return errs
 
 
@@ -1501,14 +1933,30 @@ def _verify_sanity_module(
         return []
     errs: list[str] = []
     checker_exe = "leanchecker-paranoid" if config.paranoid_kernels else "leanchecker"
-    lc_args = ["env", checker_exe]
+    toolchain_bin = _resolve_toolchain_bin_dir(config, project_dir)
+    extra_search = (toolchain_bin,) if toolchain_bin is not None else ()
+    checker_path = _resolve_binary_on_explicit_path(
+        checker_exe, project_dir, extra_search_dirs=extra_search
+    )
+    if checker_path is None:
+        return [
+            f"{checker_exe} not found in toolchain bin or explicit PATH (CWD/workspace binaries are ignored)."
+        ]
+    lean_path = _resolve_binary_on_explicit_path("lean", project_dir, extra_search_dirs=extra_search)
+    if lean_path is None:
+        return ["`lean` not found in toolchain bin or explicit PATH (CWD/workspace binaries are ignored)."]
+    lc_args = ["env", str(checker_path)]
     if config.paranoid_kernels or (
         not config.use_mathlib and _workspace_has_non_mathlib_external_packages(project_dir)
     ):
         lc_args.append("--fresh")
     lc_args.append("Specs.Sanity")
+    try:
+        lc_cmd = _lake_cmd(config, *lc_args, forbidden_root=project_dir)
+    except FileNotFoundError as exc:
+        return [str(exc)]
     rc, out, err = _run_subprocess(
-        _maybe_sandbox_cmd(_lake_cmd(config, *lc_args), project_dir, use_bwrap=use_bwrap),
+        _maybe_sandbox_cmd(lc_cmd, project_dir, use_bwrap=use_bwrap, ro_lake=True),
         project_dir,
         timeout=300,
     )
@@ -1516,23 +1964,21 @@ def _verify_sanity_module(
         errs.append(f"{checker_exe} failed on Specs.Sanity (rc={rc}): {(err or out).strip()[:800]}")
     try:
         script_path = _write_comparator_script(project_dir)
-    except ValueError as exc:
+        san_cmd = _lake_cmd(
+            config,
+            "env",
+            str(lean_path),
+            "--run",
+            str(script_path),
+            str(project_dir / "comparator.json"),
+            "--sanity-only",
+            forbidden_root=project_dir,
+        )
+    except (ValueError, FileNotFoundError) as exc:
         errs.append(str(exc))
         return errs
     rc2, out2, err2 = _run_subprocess(
-        _maybe_sandbox_cmd(
-            _lake_cmd(
-                config,
-                "env",
-                "lean",
-                "--run",
-                str(script_path),
-                str(project_dir / "comparator.json"),
-                "--sanity-only",
-            ),
-            project_dir,
-            use_bwrap=use_bwrap,
-        ),
+        _maybe_sandbox_cmd(san_cmd, project_dir, use_bwrap=use_bwrap, ro_lake=True),
         project_dir,
         timeout=180,
     )
@@ -1552,26 +1998,43 @@ def _run_native_kernel_comparator_and_check(
     has_sanity = (project_dir / "Specs" / "Sanity.lean").exists()
 
     checker_exe = "leanchecker-paranoid" if config.paranoid_kernels else "leanchecker"
+    toolchain_bin = _resolve_toolchain_bin_dir(config, project_dir)
+    extra_search = (toolchain_bin,) if toolchain_bin is not None else ()
+    checker_path = _resolve_binary_on_explicit_path(
+        checker_exe, project_dir, extra_search_dirs=extra_search
+    )
+    lean_path = _resolve_binary_on_explicit_path("lean", project_dir, extra_search_dirs=extra_search)
+    if checker_path is None:
+        errors.append(
+            f"{checker_exe} not found in toolchain bin or explicit PATH (CWD/workspace binaries are ignored)."
+        )
+        return False, False, [], errors
+    if lean_path is None:
+        errors.append(
+            "`lean` not found in toolchain bin or explicit PATH (CWD/workspace binaries are ignored)."
+        )
+        return False, False, [], errors
+
     has_non_mathlib_pkgs = _workspace_has_non_mathlib_external_packages(project_dir)
     check_ok = True
     targets = _discover_local_lean_modules(project_dir)
     if comp_cfg["solution_module"] not in targets:
         targets.append(comp_cfg["solution_module"])
-    # Also kernel-check every module from any local `path` `[[require]]` dependency directly
+    # Also kernel-check every COMPILED module from any local `path` `[[require]]` dependency
     for dep_dir in _collect_local_require_dep_dirs(project_dir):
-        for dirpath_str, dirnames, filenames in os.walk(dep_dir, followlinks=False):
+        dep_olean_root = dep_dir / ".lake" / "build" / "lib" / "lean"
+        if not dep_olean_root.is_dir() or is_reparse_or_escape(dep_olean_root, dep_dir / ".lake" / "build" / "lib"):
+            continue
+        for dirpath_str, dirnames, filenames in os.walk(dep_olean_root, followlinks=False):
             dirpath = Path(dirpath_str)
-            if dirpath == dep_dir:
-                dirnames[:] = [d for d in sorted(dirnames) if d != ".lake"]
-            else:
-                dirnames.sort()
+            dirnames.sort()
             for fname in sorted(filenames):
-                if not fname.endswith(".lean"):
+                if not fname.endswith(".olean"):
                     continue
                 p = dirpath / fname
                 if is_symlink_or_junction(p) or not p.is_file():
                     continue
-                mod_name = ".".join(p.relative_to(dep_dir).with_suffix("").parts)
+                mod_name = ".".join(p.relative_to(dep_olean_root).with_suffix("").parts)
                 if mod_name and mod_name not in targets:
                     targets.append(mod_name)
     for mod in targets:
@@ -1583,31 +2046,38 @@ def _run_native_kernel_comparator_and_check(
             and has_non_mathlib_pkgs
             and mod in {comp_cfg["solution_module"], "Specs.Sanity"}
         )
-        lc_args = ["env", checker_exe]
+        lc_args = ["env", str(checker_path)]
         if use_fresh:
             lc_args.append("--fresh")
         lc_args.append(mod)
-        rc, out, err = _run_subprocess(_lake_cmd(config, *lc_args), project_dir, timeout=300)
+        try:
+            lc_cmd = _lake_cmd(config, *lc_args, forbidden_root=project_dir)
+        except FileNotFoundError as exc:
+            check_ok = False
+            errors.append(str(exc))
+            break
+        rc, out, err = _run_subprocess(lc_cmd, project_dir, timeout=300)
         if rc != 0:
             check_ok = False
             errors.append(f"{checker_exe} failed on {mod} (rc={rc}): {(err or out).strip()[:800]}")
 
     try:
         script_path = _write_comparator_script(project_dir)
-    except ValueError as exc:
+        cmp_args = [
+            "env",
+            str(lean_path),
+            "--run",
+            str(script_path),
+            str(project_dir / "comparator.json"),
+        ]
+        if has_sanity:
+            cmp_args.append("--check-sanity")
+        cmp_cmd = _lake_cmd(config, *cmp_args, forbidden_root=project_dir)
+    except (ValueError, FileNotFoundError) as exc:
         errors.append(str(exc))
         return False, check_ok, sorted(axioms_used), errors
-    cmp_args = [
-        "env",
-        "lean",
-        "--run",
-        str(script_path),
-        str(project_dir / "comparator.json"),
-    ]
-    if has_sanity:
-        cmp_args.append("--check-sanity")
     cmp_timeout = 420 if config.use_mathlib else 180
-    rc, out, err = _run_subprocess(_lake_cmd(config, *cmp_args), project_dir, timeout=cmp_timeout)
+    rc, out, err = _run_subprocess(cmp_cmd, project_dir, timeout=cmp_timeout)
     comparator_ok = rc == 0 and "COMPARATOR_OK" in out
     if not comparator_ok:
         errors.append(f"Native kernel comparator rejected (rc={rc}): {(out + err).strip()[:900]}")
@@ -1678,6 +2148,7 @@ def verify_lean_project(
         )
     errors.extend(_validate_comparator_config(comp_cfg, config))
     errors.extend(_validate_lakefile_toml(project_dir))
+    errors.extend(_validate_lake_manifest_json(project_dir))
 
     extra_allowed = tuple(
         dict.fromkeys(
@@ -1695,7 +2166,7 @@ def verify_lean_project(
     static_ok = len(static_violations) == 0 and len(manifest_violations) == 0
     errors.extend(static_violations)
 
-    has_bwrap = shutil.which(os.environ.get("COMPARATOR_BWRAP", "bwrap")) is not None
+    has_bwrap = _resolve_bwrap_binary(project_dir) is not None
     if not has_bwrap and config.require_sandbox:
         errors.append("require_sandbox=true but Linux `bwrap` is unavailable; aborting before build.")
 
@@ -1748,12 +2219,25 @@ def verify_lean_project(
     (project_dir / ".lake").mkdir(exist_ok=True)
     use_bwrap = has_bwrap and config.require_sandbox
     build_timeout = 600 if config.use_mathlib else 300
-    specs_build_cmd = _maybe_sandbox_cmd(
-        _lake_cmd(config, "build", *specs_targets),
-        project_dir,
-        use_bwrap=use_bwrap,
-        writable_local_deps=True,
-    )
+    try:
+        specs_build_cmd = _maybe_sandbox_cmd(
+            _lake_cmd(config, "build", *specs_targets, forbidden_root=project_dir),
+            project_dir,
+            use_bwrap=use_bwrap,
+            writable_local_deps=True,
+        )
+    except FileNotFoundError as exc:
+        errors.append(str(exc))
+        return VerificationReport(
+            accepted=False,
+            sandboxed=use_bwrap,
+            build_ok=False,
+            comparator_ok=False,
+            check_ok=False,
+            static_audit_ok=static_ok,
+            errors=errors,
+            warnings=warnings,
+        )
     specs_rc, specs_out, specs_err = _run_subprocess(specs_build_cmd, project_dir, timeout=build_timeout)
     if specs_rc != 0:
         combined_build = "\n".join(p for p in (specs_out.strip(), specs_err.strip()) if p)
@@ -1772,7 +2256,7 @@ def verify_lean_project(
     pinned_dep_oleans = _snapshot_local_dep_build_artifacts(project_dir)
 
     proofs_build_cmd = _maybe_sandbox_cmd(
-        _lake_cmd(config, "build", "Proofs.Solution"),
+        _lake_cmd(config, "build", "Proofs.Solution", forbidden_root=project_dir),
         project_dir,
         use_bwrap=use_bwrap,
         writable_local_deps=True,
@@ -1858,12 +2342,12 @@ def verify_lean_project(
         )
 
     comp_rc, comp_out, comp_err = _run_subprocess(
-        _lake_cmd(config, "comparator", "--config", "comparator.json", *extra_flags),
+        _lake_cmd(config, "comparator", "--config", "comparator.json", *extra_flags, forbidden_root=project_dir),
         project_dir,
         timeout=300,
     )
     check_rc, check_out, check_err = _run_subprocess(
-        _lake_cmd(config, "check", *extra_flags), project_dir, timeout=300
+        _lake_cmd(config, "check", *extra_flags, forbidden_root=project_dir), project_dir, timeout=300
     )
 
     comp_json = _parse_last_json_object(comp_out)
@@ -1898,6 +2382,13 @@ def verify_lean_project(
             errors.append(
                 f"lake check rejected (rc={check_rc}): {(check_out or check_err).strip()[:1000]}"
             )
+        if config.require_sandbox:
+            if comp_json.get("sandboxed") is not True:
+                comparator_ok = False
+                errors.append("require_sandbox=true but `lake comparator` did not report `sandboxed: true`.")
+            if check_json.get("sandboxed") is not True:
+                check_ok = False
+                errors.append("require_sandbox=true but `lake check` did not report `sandboxed: true`.")
         sanity_errs = _verify_sanity_module(project_dir, config, use_bwrap=use_bwrap)
         if sanity_errs:
             check_ok = False
@@ -1921,19 +2412,41 @@ def verify_lean_project(
     }
 
     # Multi-kernel cross-check (Thomas Hales / Kevin Buzzard Question 4):
-    # run any configured independent external Lean 4 kernels (e.g., lean4lean, nanoda_bin).
+    # run any configured independent external Lean 4 kernels (allowlisted binary + args, resolved
+    # strictly from explicit absolute PATH entries outside workspace, via `lake env`, `.lake` ro-bind).
     extra_kernels_ok = True
+    proj_resolved = project_dir.resolve()
     if config.extra_kernels and build_ok and comparator_ok and check_ok:
-        for idx, kcmd in enumerate(config.extra_kernels):
-            klabel = Path(kcmd[0]).name or f"extra_kernel_{idx + 1}"
-            if klabel in kernel_verdicts:
-                klabel = f"{klabel}_{idx + 1}"
-            if shutil.which(kcmd[0]) is None and not Path(kcmd[0]).is_file():
-                kernel_verdicts[klabel] = "ERROR (binary not found)"
-                errors.append(f"Configured extra kernel `{kcmd[0]}` not found on PATH.")
+        toolchain_bin = _resolve_toolchain_bin_dir(config, proj_resolved)
+        extra_search = (toolchain_bin,) if toolchain_bin is not None else ()
+        for idx, raw_kcmd in enumerate(config.extra_kernels):
+            klabel = f"extra_kernel_{idx + 1}"
+            try:
+                kcmd = validate_extra_kernel_argv(raw_kcmd, "verification.extra_kernels")
+            except ValueError as exc:
+                kernel_verdicts[klabel] = "ERROR (invalid kernel argv)"
+                errors.append(str(exc))
                 extra_kernels_ok = False
                 continue
-            run_kcmd = _maybe_sandbox_cmd(kcmd, project_dir, use_bwrap=use_bwrap)
+            exe_raw = kcmd[0]
+            stem = exe_raw[:-4].lower() if exe_raw.lower().endswith(".exe") else exe_raw.lower()
+            klabel = stem if stem not in kernel_verdicts else f"{stem}_{idx + 1}"
+            if stem == "nanoda_bin":
+                if not _is_safe_workspace_rel_file(proj_resolved, kcmd[1]):
+                    kernel_verdicts[klabel] = "ERROR (invalid nanoda target)"
+                    errors.append(f"Invalid `nanoda_bin` export file target inside workspace: `{kcmd[1]}`.")
+                    extra_kernels_ok = False
+                    continue
+            exe_path = _resolve_binary_on_explicit_path(exe_raw, proj_resolved, extra_search_dirs=extra_search)
+            if exe_path is None:
+                kernel_verdicts[klabel] = "ERROR (binary not found)"
+                errors.append(
+                    f"Configured extra kernel `{exe_raw}` not found in toolchain bin or explicit PATH (CWD/workspace binaries are ignored)."
+                )
+                extra_kernels_ok = False
+                continue
+            full_kcmd = _lake_cmd(config, "env", str(exe_path), *kcmd[1:], forbidden_root=proj_resolved)
+            run_kcmd = _maybe_sandbox_cmd(full_kcmd, project_dir, use_bwrap=use_bwrap, ro_lake=True)
             k_rc, k_out, k_err = _run_subprocess(run_kcmd, project_dir, timeout=300)
             if k_rc == 0:
                 kernel_verdicts[klabel] = "PASS"
@@ -1945,10 +2458,13 @@ def verify_lean_project(
                 )
                 extra_kernels_ok = False
 
+    sandbox_verified = bool(comp_json.get("sandboxed", False)) and bool(
+        check_json.get("sandboxed", False) if not startup_failure else False
+    )
     accepted = static_ok and build_ok and comparator_ok and check_ok and extra_kernels_ok
     return VerificationReport(
         accepted=accepted,
-        sandboxed=bool(comp_json.get("sandboxed", False)),
+        sandboxed=sandbox_verified,
         build_ok=build_ok,
         comparator_ok=comparator_ok,
         check_ok=check_ok,

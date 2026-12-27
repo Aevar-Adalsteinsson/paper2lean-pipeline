@@ -38,7 +38,10 @@ _CONVENTION_HINT_RE = re.compile(
 _DEGENERATE_EXAMPLE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("trivial `Unit` / `PUnit` carrier", re.compile(r"\b(?:Unit|PUnit)\b")),
     ("empty carrier (`Empty` / `PEmpty` / `Fin 0`)", re.compile(r"\b(?:Empty|PEmpty)\b|\bFin\s+0\b")),
-    ("empty set witness (`∅` / `Set.empty`)", re.compile(r"∅|\b(?:Set|Finset)\.empty\b")),
+    (
+        "empty set witness (`⟨∅, ...⟩` / `⟨Set.empty, ...⟩`)",
+        re.compile(r"⟨\s*(?:∅|(?:Set|Finset)\.empty\b)"),
+    ),
     ("constant-zero witness map (`fun _ => 0`)", re.compile(r"\bfun\s+(?:_\s+)+=>\s*0\b")),
     ("trivial tautology (`True` / `0 = 0` / `1 = 1`)", re.compile(r":\s*(?:True|0\s*=\s*0|1\s*=\s*1)\s*:=")),
 ]
@@ -157,13 +160,33 @@ def compute_faithfulness_scores(
         if not f.repaired and f.severity in blocking_severities
     }
 
-    scores: dict[str, float] = {}
-    blocked_cone: set[str] = set()
+    # Build effective dependency map combining LaTeX DAG edges AND actual Lean symbol references
+    # inside `lean_spec` + `lean_proof` so a faulty definition always caps/blocks every theorem using it.
+    lean_name_to_id: dict[str, str] = {
+        dag.nodes[nid].lean_name: nid
+        for nid in dag.topological_order
+        if dag.nodes[nid].lean_name
+    }
+    effective_deps: dict[str, list[str]] = {}
+    for nid in dag.topological_order:
+        node = dag.nodes[nid]
+        deps: list[str] = [d for d in node.dependencies if d in dag.nodes and d != nid]
+        code_blob = strip_lean_comments((node.lean_spec or "") + "\n" + (node.lean_proof or ""))
+        if code_blob:
+            for lname, dep_id in lean_name_to_id.items():
+                if dep_id == nid or dep_id in deps:
+                    continue
+                if re.search(rf"(?<![\w']){re.escape(lname)}(?![\w'])", code_blob):
+                    deps.append(dep_id)
+        effective_deps[nid] = deps
+
+    own_scores: dict[str, float] = {}
+    drifted_nodes: set[str] = set()
 
     for nid in dag.topological_order:
         node = dag.nodes[nid]
         if node.kind == NodeKind.ASSUMPTION:
-            scores[nid] = 1.0
+            own_scores[nid] = 1.0
             continue
 
         m = metrics.get(nid, {})
@@ -171,37 +194,50 @@ def compute_faithfulness_scores(
         if not has_spec:
             own_score = 0.0
         else:
-            # 1. Test ratio (40%): public + held-back tests
-            tests_total = int(m.get("tests_total", len(node.sanity_checks) + len(node.catalog.held_back_tests)))
+            # 1. Test ratio (40%): public + held-back tests (NEVER credit unexecuted held_back_tests!)
+            tests_total = int(
+                m.get("tests_total", len(node.sanity_checks) + len(node.catalog.held_back_tests))
+            )
             if "tests_passed" in m:
                 tests_passed = int(m["tests_passed"])
-                test_ratio = (tests_passed / tests_total) if tests_total > 0 else 0.5
+                test_ratio = (tests_passed / tests_total) if tests_total > 0 else 0.0
             else:
-                # Without explicit Referee execution, audited/verified sanity checks earn partial credit
                 if tests_total > 0 and node.status in {
                     NodeStatus.SPEC_AUDITED,
                     NodeStatus.SPEC_FROZEN,
                     NodeStatus.PROVED,
                     NodeStatus.VERIFIED,
                 }:
+                    pub_passed = len(node.sanity_checks)
                     non_degen = sum(
                         1
                         for c in (*node.sanity_checks, *node.catalog.non_degenerate_examples)
                         if detect_degenerate_example(c) is None
                     )
-                    test_ratio = 1.0 if non_degen > 0 else 0.65
+                    pub_weight = 1.0 if non_degen > 0 else 0.65
+                    # Unexecuted held-back tests count as 0 passed until Referee runs them
+                    test_ratio = (pub_passed * pub_weight) / tests_total
                 elif node.status in {NodeStatus.PROVED, NodeStatus.VERIFIED}:
-                    test_ratio = 0.5
+                    test_ratio = 0.40
                 else:
                     test_ratio = 0.0
 
-            # 2. Planted-error catch ratio (35%)
+            # 2. Planted-error catch ratio (35%) — conservative baseline when uncalibrated
             planted_total = int(m.get("planted_total", len(node.catalog.incorrect_variants)))
             if planted_total > 0 and "planted_caught" in m:
                 planted_ratio = int(m["planted_caught"]) / planted_total
             elif planted_total == 0:
-                # Neutral baseline when no planted variants have been calibrated yet
-                planted_ratio = 0.70 if node.status in {NodeStatus.SPEC_AUDITED, NodeStatus.SPEC_FROZEN, NodeStatus.PROVED, NodeStatus.VERIFIED} else 0.0
+                planted_ratio = (
+                    0.50
+                    if node.status
+                    in {
+                        NodeStatus.SPEC_AUDITED,
+                        NodeStatus.SPEC_FROZEN,
+                        NodeStatus.PROVED,
+                        NodeStatus.VERIFIED,
+                    }
+                    else 0.0
+                )
             else:
                 planted_ratio = 0.0
 
@@ -211,36 +247,66 @@ def compute_faithfulness_scores(
             elif node.catalog.readback_english.strip():
                 readback_ratio = 1.0
             else:
-                readback_ratio = 0.70 if node.status in {NodeStatus.SPEC_AUDITED, NodeStatus.SPEC_FROZEN, NodeStatus.PROVED, NodeStatus.VERIFIED} else 0.0
+                readback_ratio = (
+                    0.50
+                    if node.status
+                    in {
+                        NodeStatus.SPEC_AUDITED,
+                        NodeStatus.SPEC_FROZEN,
+                        NodeStatus.PROVED,
+                        NodeStatus.VERIFIED,
+                    }
+                    else 0.0
+                )
 
             own_score = round(
                 0.40 * test_ratio + 0.35 * planted_ratio + 0.25 * readback_ratio,
                 4,
             )
 
-        # Post-audit drift check (STANDARD.md Rule 4)
+        # Post-audit drift check (STANDARD.md Rule 4 — also catches cleared `lean_spec == ""`)
         cur_sha = spec_content_sha256(node.lean_spec) if has_spec else ""
-        drifted = bool(node.spec_sha256_at_audit and cur_sha and node.spec_sha256_at_audit != cur_sha)
-        if drifted:
+        if node.spec_sha256_at_audit and node.spec_sha256_at_audit != cur_sha:
+            drifted_nodes.add(nid)
             own_score = min(own_score, 0.25)
 
-        # Cap by `min` over all upstream dependencies (Tianyi Peng / Jordan anti-drift cap)
-        dep_scores = [scores[d] for d in node.dependencies if d in scores]
-        capped = min([own_score, *dep_scores]) if dep_scores else own_score
-        node.faithfulness_score = round(max(0.0, min(1.0, capped)), 4)
-        scores[nid] = node.faithfulness_score
+        own_scores[nid] = round(max(0.0, min(1.0, own_score)), 4)
 
-        is_blocked = (
-            nid in directly_blocked
-            or drifted
-            or any(d in blocked_cone for d in node.dependencies)
-        )
-        if is_blocked:
-            blocked_cone.add(nid)
+    # Fixed-point propagation of `min` faithfulness cap and blocked-fault cone over ALL effective deps
+    scores: dict[str, float] = dict(own_scores)
+    blocked_cone: set[str] = set(directly_blocked) | set(drifted_nodes)
+    for _ in range(len(dag.topological_order) + 1):
+        changed = False
+        for nid in dag.topological_order:
+            deps = effective_deps.get(nid, [])
+            if deps:
+                new_score = min(scores[nid], *(scores[d] for d in deps if d in scores))
+                if new_score < scores[nid]:
+                    scores[nid] = round(new_score, 4)
+                    changed = True
+                if nid not in blocked_cone and any(d in blocked_cone for d in deps):
+                    blocked_cone.add(nid)
+                    changed = True
+        if not changed:
+            break
 
+    for nid in dag.topological_order:
+        node = dag.nodes[nid]
+        if node.kind == NodeKind.ASSUMPTION:
+            continue
+        node.faithfulness_score = scores[nid]
+        is_blocked = nid in blocked_cone
+        has_spec = bool(node.lean_spec.strip())
         if node.kind == NodeKind.DEFINITION:
             node.proof_credited = (
                 not is_blocked
+                and node.status
+                in {
+                    NodeStatus.SPEC_AUDITED,
+                    NodeStatus.SPEC_FROZEN,
+                    NodeStatus.PROVED,
+                    NodeStatus.VERIFIED,
+                }
                 and node.faithfulness_score >= faithfulness_threshold
                 and has_spec
             )
