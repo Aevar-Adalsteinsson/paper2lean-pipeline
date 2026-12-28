@@ -29,13 +29,11 @@ from .formalizer import (
     is_reparse_or_escape,
     is_symlink_or_junction,
     verify_specs_manifest,
-    verify_workspace_toolchain_file,
 )
 from .lean_syntax import (
     count_top_level_declarations,
     extract_declared_name,
     is_definitional_decl,
-    is_official_lean_toolchain,
     is_valid_lean_ident,
     normalize_guillemets,
     split_declaration_head,
@@ -44,12 +42,15 @@ from .lean_syntax import (
 from .models import NodeKind, NodeStatus, PaperDAG, PaperNode, PipelineMode
 from .verifier import (
     _check_lake_dir_safe,
+    _collect_local_require_dep_map,
+    _has_reparse_prefix,
     _lake_cmd,
     _maybe_sandbox_cmd,
     _resolve_bwrap_binary,
     _resolve_cli_executable,
     _run_subprocess,
     _validate_workspace_lake_config,
+    _workspace_declares_mathlib_transitively,
     audit_lean_source_text,
     extract_frozen_require_import_prefixes,
 )
@@ -249,10 +250,12 @@ def _check_lean_snippet(
             project_dir,
             use_bwrap=(has_bwrap and config.require_sandbox),
         )
-        rc, stdout_str, stderr_str = _run_subprocess(cmd, project_dir, timeout=timeout_s)
+        uses_mathlib = config.use_mathlib or _workspace_declares_mathlib_transitively(project_dir)
+        eff_timeout = max(timeout_s, max(90, config.tier0_timeout_seconds * 2)) if uses_mathlib else timeout_s
+        rc, stdout_str, stderr_str = _exec_subprocess(cmd, project_dir, timeout=eff_timeout)
         diag = (stderr_str + "\n" + stdout_str).strip()
         if rc == 124:
-            return False, f"Lean elaboration timed out after {timeout_s}s"
+            return False, f"Lean elaboration timed out after {eff_timeout}s"
         if rc != 0:
             return False, diag
         if re.search(r"declaration uses ['`\"]sorry['`\"]", diag) or "sorryAx" in diag:
@@ -441,14 +444,14 @@ def _batch_screen_tier0(
 
 def _snapshot_workspace_lean_files(
     project_dir: Path,
-) -> tuple[set[Path], list[str], str | None]:
-    """Record all `.lean` files, any symlinks/NTFS junctions outside top-level `.lake/`,
-    and the SHA-256 digest of `Proofs.lean` (if present).
+) -> tuple[dict[Path, str], list[str], str | None]:
+    """Record SHA-256 digests of all `.lean` files, any symlinks/NTFS junctions outside top-level
+    `.lake/`, and the SHA-256 digest of `Proofs.lean` (if present).
 
     Prunes symlink/junction directories so `os.walk` never traverses outside `project_dir` on
     Windows/Python 3.11.
     """
-    files: set[Path] = set()
+    files: dict[Path, str] = {}
     links: list[str] = []
     for dirpath_str, dirnames, filenames in os.walk(project_dir, followlinks=False):
         dirpath = Path(dirpath_str)
@@ -470,8 +473,11 @@ def _snapshot_workspace_lean_files(
             if is_symlink_or_junction(fp):
                 links.append(str(rel))
                 continue
-            if fname.endswith(".lean"):
-                files.add(rel)
+            if fname.lower().endswith(".lean"):
+                try:
+                    files[rel] = _sha256_file(fp) if fp.is_file() else "<non-file>"
+                except OSError:
+                    files[rel] = "<unreadable>"
     proofs_root = project_dir / "Proofs.lean"
     proofs_root_hash: str | None = None
     if proofs_root.is_file() and not is_symlink_or_junction(proofs_root):
@@ -485,6 +491,16 @@ def _snapshot_workspace_lean_files(
 _WIN_REPARSE_LINK_TAGS_PROVER: frozenset[int] = frozenset({0xA0000003, 0xA000000C})
 _PKG_CONFIG_FILENAMES: frozenset[str] = frozenset(
     {"lakefile.toml", "lakefile.lean", "lake-manifest.json", "lean-toolchain"}
+)
+_PKG_SYMLINK_FORBIDDEN_EXTS: tuple[str, ...] = (
+    ".lean",
+    ".olean",
+    ".ilean",
+    ".c",
+    ".o",
+    ".so",
+    ".dll",
+    ".dylib",
 )
 _FULL_HASH_FILE_LIMIT: int = 2000
 
@@ -507,17 +523,19 @@ def _collect_imported_mathlib_olean_rels(project_dir: Path) -> set[Path]:
 
 
 def _is_git_security_file(rel: Path) -> bool:
-    """True for a regular `.git` pointer file, `.git/config`, `.git/HEAD`, `.git/hooks/*`, `.git/info/*`."""
+    """True for a regular `.git` pointer file, ALL top-level files inside `.git/` (`config`, `HEAD`,
+    `index`, `commondir`, `gitdir`, `config.worktree`, `packed-refs`, etc.), `.git/hooks/*`,
+    `.git/info/*`, `.git/refs/**`, and `.git/objects/info/*`."""
     parts_l = [p.lower() for p in rel.parts]
     if ".git" not in parts_l:
         return False
     git_idx = parts_l.index(".git")
     sub = parts_l[git_idx + 1 :]
-    if not sub:
+    if not sub or len(sub) == 1:
         return True
-    if sub[0] in {"config", "head"} and len(sub) == 1:
+    if sub[0] in {"hooks", "info", "refs"}:
         return True
-    return sub[0] in {"hooks", "info"}
+    return len(sub) >= 2 and sub[0] == "objects" and sub[1] == "info"
 
 
 def _snapshot_lake_packages_digests(project_dir: Path) -> tuple[dict[Path, str], list[str]]:
@@ -534,68 +552,231 @@ def _snapshot_lake_packages_digests(project_dir: Path) -> tuple[dict[Path, str],
       (Note: for untrusted CLI agents on large trees, OS sandboxing via Linux `bwrap` or a
       container/VM remains the primary tamper/RCE boundary.)
     """
-    pkg_dir = project_dir / ".lake" / "packages"
-    if is_reparse_or_escape(pkg_dir, project_dir / ".lake"):
-        return {}, [".lake/packages"]
-    if not pkg_dir.is_dir():
-        return {}, []
-
+    lake_dir = project_dir / ".lake"
+    if is_reparse_or_escape(lake_dir, project_dir):
+        return {}, [".lake"]
     symlinks: list[str] = []
-    entries: list[tuple[Path, str, os.stat_result]] = []
-    git_entries: list[tuple[Path, str, os.stat_result]] = []
-    pkg_dir_str = str(pkg_dir)
-    stack: list[tuple[str, bool]] = [(pkg_dir_str, False)]
-
-    while stack:
-        cur, in_git = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                for entry in it:
-                    rel = Path(os.path.relpath(entry.path, pkg_dir_str))
-                    try:
-                        if entry.is_symlink():
-                            symlinks.append(str(rel))
-                            continue
-                        st = entry.stat(follow_symlinks=False)
-                        if os.name == "nt" and getattr(st, "st_reparse_tag", 0) in _WIN_REPARSE_LINK_TAGS_PROVER:
-                            symlinks.append(str(rel))
-                            continue
-                    except OSError:
-                        symlinks.append(str(rel))
-                        continue
-                    child_in_git = in_git or (entry.name.lower() == ".git")
-                    if entry.is_dir(follow_symlinks=False):
-                        # Inside `.git`, descend into root & `hooks` (skipping giant `.git/objects` pack tree)
-                        if not in_git or entry.name.lower() in {"hooks", "info"}:
-                            stack.append((entry.path, child_in_git))
-                    elif entry.is_file(follow_symlinks=False):
-                        if child_in_git:
-                            if _is_git_security_file(rel):
-                                git_entries.append((rel, entry.path, st))
-                        else:
-                            entries.append((rel, entry.path, st))
-        except OSError:
-            symlinks.append(os.path.relpath(cur, pkg_dir_str))
-
-    full_hash_all = len(entries) <= _FULL_HASH_FILE_LIMIT
-    imported_oleans = _collect_imported_mathlib_olean_rels(project_dir) if not full_hash_all else set()
     digests: dict[Path, str] = {}
-    for rel, full_path, _st in git_entries:
-        try:
-            with open(full_path, "rb") as fh:
-                digests[rel] = hashlib.file_digest(fh, "sha256").hexdigest()
-        except OSError:
-            digests[rel] = "<unreadable>"
-    for rel, full_path, st in entries:
-        if full_hash_all or rel.name.lower() in _PKG_CONFIG_FILENAMES or rel in imported_oleans:
+
+    pkg_dir = lake_dir / "packages"
+    if is_reparse_or_escape(pkg_dir, lake_dir):
+        return {}, [".lake/packages"]
+    if pkg_dir.is_dir():
+        entries: list[tuple[Path, str, os.stat_result]] = []
+        git_entries: list[tuple[Path, str, os.stat_result]] = []
+        pkg_dir_str = str(pkg_dir)
+        stack: list[tuple[str, bool]] = [(pkg_dir_str, False)]
+
+        while stack:
+            cur, in_git = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        rel = Path(os.path.relpath(entry.path, pkg_dir_str))
+                        try:
+                            if entry.is_symlink():
+                                # Mirror `verifier.py`'s authenticated upstream doc-symlink policy
+                                # (e.g. `batteries/docs/README.md -> ../README.md` on Linux/macOS):
+                                # record target in `digests[rel]` only for nested non-code/non-config
+                                # file symlinks staying inside `<pkg>`, so any new/modified/escaping/
+                                # code/dir symlink still triggers tamper detection immediately.
+                                rel_posix_l = rel.as_posix().lower()
+                                allowed_doc_link = False
+                                if (
+                                    not in_git
+                                    and len(rel.parts) >= 3
+                                    and rel.parts[1].lower() != ".lake"
+                                    and rel.name.lower() not in _PKG_CONFIG_FILENAMES
+                                    and not rel_posix_l.endswith(_PKG_SYMLINK_FORBIDDEN_EXTS)
+                                ):
+                                    try:
+                                        pkg_root_res = (pkg_dir / rel.parts[0]).resolve()
+                                        link_res = Path(entry.path).resolve()
+                                        if link_res.is_file() and link_res.is_relative_to(pkg_root_res):
+                                            digests[rel] = f"SYMLINK:{os.readlink(entry.path)}"
+                                            allowed_doc_link = True
+                                    except OSError:
+                                        allowed_doc_link = False
+                                if not allowed_doc_link:
+                                    symlinks.append(str(rel))
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            if os.name == "nt" and getattr(st, "st_reparse_tag", 0) in _WIN_REPARSE_LINK_TAGS_PROVER:
+                                symlinks.append(str(rel))
+                                continue
+                        except OSError:
+                            symlinks.append(str(rel))
+                            continue
+                        child_in_git = in_git or (entry.name.lower() == ".git")
+                        if entry.is_dir(follow_symlinks=False):
+                            # Inside `.git`, descend into hooks, info, refs/**, and objects/info (skipping pack blobs)
+                            if not in_git:
+                                stack.append((entry.path, child_in_git))
+                            else:
+                                parts_l = [p.lower() for p in rel.parts]
+                                g_idx = parts_l.index(".git")
+                                sub_d = parts_l[g_idx + 1 :]
+                                if (
+                                    sub_d[0] in {"hooks", "info", "refs"}
+                                    or sub_d == ["objects"]
+                                    or sub_d[:2] == ["objects", "info"]
+                                ):
+                                    stack.append((entry.path, child_in_git))
+                        elif entry.is_file(follow_symlinks=False):
+                            if child_in_git:
+                                if _is_git_security_file(rel):
+                                    git_entries.append((rel, entry.path, st))
+                            else:
+                                entries.append((rel, entry.path, st))
+            except OSError:
+                symlinks.append(os.path.relpath(cur, pkg_dir_str))
+
+        full_hash_all = len(entries) <= _FULL_HASH_FILE_LIMIT
+        imported_oleans = _collect_imported_mathlib_olean_rels(project_dir) if not full_hash_all else set()
+        for rel, full_path, _st in git_entries:
             try:
                 with open(full_path, "rb") as fh:
                     digests[rel] = hashlib.file_digest(fh, "sha256").hexdigest()
             except OSError:
                 digests[rel] = "<unreadable>"
-        else:
-            win_attr = getattr(st, "st_file_attributes", 0) if os.name == "nt" else 0
-            digests[rel] = f"STAT:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_ino}:{win_attr}"
+        for rel, full_path, st in entries:
+            if full_hash_all or rel.name.lower() in _PKG_CONFIG_FILENAMES or rel in imported_oleans:
+                try:
+                    with open(full_path, "rb") as fh:
+                        digests[rel] = hashlib.file_digest(fh, "sha256").hexdigest()
+                except OSError:
+                    digests[rel] = "<unreadable>"
+            else:
+                win_attr = getattr(st, "st_file_attributes", 0) if os.name == "nt" else 0
+                digests[rel] = f"STAT:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_ino}:{win_attr}"
+
+    # Also snapshot `.lake/config/`, `.lake/cache/`, and `.lake/build/lib/lean/Specs*` so a CLI agent
+    # cannot poison precompiled `lakefile.olean` / cache / compiled Specs artifacts
+    for lake_sub in ("config", "cache"):
+        sub_p = lake_dir / lake_sub
+        if is_reparse_or_escape(sub_p, lake_dir):
+            symlinks.append(f".lake/{lake_sub}")
+            continue
+        if sub_p.is_dir():
+            for dp_str, dnames, fnames in os.walk(sub_p, followlinks=False):
+                dp = Path(dp_str)
+                kept_d: list[str] = []
+                for d in sorted(dnames):
+                    cand_d = dp / d
+                    if is_reparse_or_escape(cand_d, dp):
+                        symlinks.append(str(cand_d.relative_to(project_dir)))
+                    else:
+                        kept_d.append(d)
+                dnames[:] = kept_d
+                for fn in sorted(fnames):
+                    fp = dp / fn
+                    rel_k = Path("__lake__") / fp.relative_to(lake_dir)
+                    if is_symlink_or_junction(fp):
+                        symlinks.append(str(fp.relative_to(project_dir)))
+                    elif fp.is_file():
+                        try:
+                            with open(fp, "rb") as fh:
+                                digests[rel_k] = hashlib.file_digest(fh, "sha256").hexdigest()
+                        except OSError:
+                            digests[rel_k] = "<unreadable>"
+    specs_lib = lake_dir / "build" / "lib" / "lean"
+    if _has_reparse_prefix(lake_dir, ("build", "lib", "lean")):
+        symlinks.append(".lake/build/lib/lean")
+    elif specs_lib.is_dir():
+            for dp_str, dnames, fnames in os.walk(specs_lib, followlinks=False):
+                dp = Path(dp_str)
+                kept_s: list[str] = []
+                for d in sorted(dnames):
+                    cand_d = dp / d
+                    if is_reparse_or_escape(cand_d, dp):
+                        symlinks.append(str(cand_d.relative_to(project_dir)))
+                    else:
+                        kept_s.append(d)
+                dnames[:] = kept_s
+                for fn in sorted(fnames):
+                    fp = dp / fn
+                    rel_lib = fp.relative_to(specs_lib).as_posix()
+                    if not (rel_lib.lower().startswith("specs/") or rel_lib.lower().startswith("specs.")):
+                        continue
+                    rel_k = Path("__specs_build__") / fp.relative_to(specs_lib)
+                    if is_symlink_or_junction(fp):
+                        symlinks.append(str(fp.relative_to(project_dir)))
+                    elif fp.is_file():
+                        try:
+                            with open(fp, "rb") as fh:
+                                digests[rel_k] = hashlib.file_digest(fh, "sha256").hexdigest()
+                        except OSError:
+                            digests[rel_k] = "<unreadable>"
+
+    # Also snapshot audited external local `path` `[[require]]` dependencies (sources, Lake configs,
+    # and `<dep>/.lake/{config,cache,build/lib/lean}`) so CLI agents & Stage 3.5 refactors cannot
+    # weaken imported local definitions or poison local dependency build caches.
+    for dep_name, dep_dir in sorted(_collect_local_require_dep_map(project_dir).items()):
+        if not dep_dir.is_dir():
+            continue
+        for dp_str, dnames, fnames in os.walk(dep_dir, followlinks=False):
+            dp = Path(dp_str)
+            if dp == dep_dir:
+                dnames[:] = [d for d in sorted(dnames) if d != ".lake"]
+            else:
+                dnames.sort()
+            kept_dep_d: list[str] = []
+            for d in dnames:
+                cand_d = dp / d
+                if is_reparse_or_escape(cand_d, dp):
+                    symlinks.append(f"dep:{dep_name}/{cand_d.relative_to(dep_dir).as_posix()}")
+                else:
+                    kept_dep_d.append(d)
+            dnames[:] = kept_dep_d
+            for fn in sorted(fnames):
+                fp = dp / fn
+                rel_dep = fp.relative_to(dep_dir)
+                if is_symlink_or_junction(fp):
+                    symlinks.append(f"dep:{dep_name}/{rel_dep.as_posix()}")
+                    continue
+                if (
+                    fn.lower().endswith(".lean")
+                    or (dp == dep_dir and fn.lower() in _PKG_CONFIG_FILENAMES)
+                ) and fp.is_file():
+                    rel_k = Path("__local_dep__") / dep_name / rel_dep
+                    try:
+                        with open(fp, "rb") as fh:
+                            digests[rel_k] = hashlib.file_digest(fh, "sha256").hexdigest()
+                    except OSError:
+                        digests[rel_k] = "<unreadable>"
+        dep_lake = dep_dir / ".lake"
+        if is_reparse_or_escape(dep_lake, dep_dir):
+            symlinks.append(f"dep:{dep_name}/.lake")
+            continue
+        for sub_rel in (Path("config"), Path("cache"), Path("build") / "lib" / "lean"):
+            sub_p = dep_lake / sub_rel
+            if _has_reparse_prefix(dep_lake, sub_rel.parts):
+                symlinks.append(f"dep:{dep_name}/.lake/{sub_rel.as_posix()}")
+                continue
+            if not sub_p.exists():
+                continue
+            if sub_p.is_dir():
+                for dp_str, dnames, fnames in os.walk(sub_p, followlinks=False):
+                    dp = Path(dp_str)
+                    kept_l: list[str] = []
+                    for d in sorted(dnames):
+                        cand_d = dp / d
+                        if is_reparse_or_escape(cand_d, dp):
+                            symlinks.append(f"dep:{dep_name}/.lake/{cand_d.relative_to(dep_lake).as_posix()}")
+                        else:
+                            kept_l.append(d)
+                    dnames[:] = kept_l
+                    for fn in sorted(fnames):
+                        fp = dp / fn
+                        rel_k = Path("__local_dep_lake__") / dep_name / fp.relative_to(dep_lake)
+                        if is_symlink_or_junction(fp):
+                            symlinks.append(f"dep:{dep_name}/.lake/{fp.relative_to(dep_lake).as_posix()}")
+                        elif fp.is_file():
+                            try:
+                                with open(fp, "rb") as fh:
+                                    digests[rel_k] = hashlib.file_digest(fh, "sha256").hexdigest()
+                            except OSError:
+                                digests[rel_k] = "<unreadable>"
     return digests, sorted(symlinks)
 
 
@@ -611,7 +792,7 @@ def _path_has_reparse_ancestor(project_dir: Path, rel: Path) -> bool:
 
 def _verify_and_cleanup_cli_side_effects(
     project_dir: Path,
-    before_ws_state: tuple[set[Path], list[str], str | None],
+    before_ws_state: tuple[dict[Path, str], list[str], str | None],
     before_pkg_state: tuple[dict[Path, str], list[str]],
     expected_digests: dict[str, str] | None,
 ) -> str | None:
@@ -639,7 +820,7 @@ def _verify_and_cleanup_cli_side_effects(
     if before_proofs_root_hash is not None and after_proofs_root_hash != before_proofs_root_hash:
         return "CLI agent tampered with `Proofs.lean`."
 
-    new_lean_files = sorted(after_lean_files - before_lean_files)
+    new_lean_files = sorted(set(after_lean_files) - set(before_lean_files))
     if new_lean_files:
         for rel in new_lean_files:
             if _path_has_reparse_ancestor(project_dir, rel):
@@ -649,6 +830,15 @@ def _verify_and_cleanup_cli_side_effects(
             except OSError:
                 pass
         return f"CLI agent dropped unexpected Lean file(s) into workspace: {[str(p) for p in new_lean_files]}"
+
+    modified_lean_files = sorted(
+        rel for rel, old_hash in before_lean_files.items() if after_lean_files.get(rel) != old_hash
+    )
+    if modified_lean_files:
+        return (
+            f"CLI agent modified or deleted existing Lean file(s) in workspace: "
+            f"{[str(p) for p in modified_lean_files]}"
+        )
 
     after_pkg_digests, after_pkg_symlinks = _snapshot_lake_packages_digests(project_dir)
     before_pkg_digests, before_pkg_symlinks = before_pkg_state
@@ -950,7 +1140,13 @@ class CLIAgentBackend(ProverBackend):
         if not cand or not _is_strictly_shorter_proof(cand, current_proof):
             return False, current_proof, "CLI golf did not produce a shorter proof."
         ok, _ = _check_lean_snippet(
-            project_dir, config, prior_declarations, cand, node.lean_name, head, timeout_s=60
+            project_dir,
+            config,
+            prior_declarations,
+            cand,
+            node.lean_name,
+            head,
+            timeout_s=(max(90, config.tier0_timeout_seconds * 2) if config.use_mathlib else 60),
         )
         if ok:
             return True, cand, "Shortened by cli_agent proof golf"
@@ -1143,13 +1339,19 @@ class OpenAICompatBackend(ProverBackend):
                 return False, current_proof, "Golf API returned empty choices."
             msg = choices[0].get("message") if isinstance(choices[0], dict) else None
             reply = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
-        except Exception:
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError):
             return False, current_proof, "Golf API request failed."
         cand = _extract_lean_code_block(reply)
         if not cand or not _is_strictly_shorter_proof(cand, current_proof):
             return False, current_proof, "Golf API did not produce a shorter proof."
         ok, _ = _check_lean_snippet(
-            project_dir, config, prior_declarations, cand, node.lean_name, head, timeout_s=60
+            project_dir,
+            config,
+            prior_declarations,
+            cand,
+            node.lean_name,
+            head,
+            timeout_s=(max(90, config.tier0_timeout_seconds * 2) if config.use_mathlib else 60),
         )
         if ok:
             return True, cand, f"Shortened by openai_compat ({config.api_model}) proof golf"
@@ -1190,10 +1392,11 @@ def _ensure_defs_built(project_dir: Path, config: PipelineConfig) -> tuple[bool,
             use_bwrap=(has_bwrap and config.require_sandbox),
             writable_local_deps=True,
         )
+        uses_mathlib = config.use_mathlib or _workspace_declares_mathlib_transitively(project_dir)
         rc, stdout_str, stderr_str = _exec_subprocess(
             cmd,
             project_dir,
-            timeout=(600 if config.use_mathlib else 180),
+            timeout=(600 if uses_mathlib else 180),
         )
         combined = "\n".join(p for p in (stdout_str.strip(), stderr_str.strip()) if p)
         return rc == 0, combined
@@ -1316,7 +1519,8 @@ def _probe_unused_tactic_lines(
         tf.write(content)
         tmp_path = Path(tf.name)
     try:
-        eff_timeout = max(timeout_s, 90) if config.use_mathlib else timeout_s
+        uses_mathlib = config.use_mathlib or _workspace_declares_mathlib_transitively(project_dir)
+        eff_timeout = max(timeout_s, 90) if uses_mathlib else timeout_s
         cmd = _maybe_sandbox_cmd(
             _lake_cmd(
                 config,
@@ -1445,7 +1649,8 @@ def minimize_lean_proof(
             i for i in reversed(body_indices) if i not in flagged_lines
         ]
         probes_used = 0
-        max_probes = 4 if config.use_mathlib else 10
+        uses_mathlib_m = config.use_mathlib or _workspace_declares_mathlib_transitively(project_dir)
+        max_probes = 4 if uses_mathlib_m else 10
         removed_count = 0
         # Track deleted original indices so every subsequent `orig_idx` maps accurately into `cur_lines_list`
         cur_lines_list = list(decl_lines)
@@ -1650,7 +1855,7 @@ def prove_dag(
                 node.lean_proof.strip(),
                 expected_name=node.lean_name,
                 expected_head=head,
-                timeout_s=60,
+                timeout_s=(max(90, config.tier0_timeout_seconds * 2) if config.use_mathlib else 60),
             )
             if ok_existing:
                 tier = node.proved_by_tier or "provided"
@@ -1746,7 +1951,7 @@ def prove_dag(
                     human_proof,
                     expected_name=node.lean_name,
                     expected_head=head,
-                    timeout_s=60,
+                    timeout_s=(max(90, config.tier0_timeout_seconds * 2) if config.use_mathlib else 60),
                 )
                 if hok:
                     _finalize_proved_node(

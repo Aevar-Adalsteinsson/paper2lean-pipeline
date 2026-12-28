@@ -151,12 +151,11 @@ def _build_env_map_from_preamble(preamble: str) -> tuple[dict[str, NodeKind], se
     for m in _NEWTHEOREM_RE.finditer(preamble):
         env_name = m.group("env").strip().lower()
         disp = re.sub(r"[^a-z]+", " ", m.group("disp").lower()).strip()
-        first_word = disp.split()[0] if disp else ""
-        if env_name not in env_map and first_word in _DISPLAY_TO_KIND:
-            if not env_name.endswith("*"):
-                env_map[env_name] = _DISPLAY_TO_KIND[first_word]
-                if first_word == "conjecture":
-                    conj_envs.add(env_name)
+        matched_word = next((w for w in disp.split() if w in _DISPLAY_TO_KIND), "")
+        if env_name and env_name not in env_map and matched_word:
+            env_map[env_name] = _DISPLAY_TO_KIND[matched_word]
+            if matched_word == "conjecture":
+                conj_envs.add(env_name)
     return env_map, conj_envs
 
 
@@ -747,6 +746,8 @@ def ingest_latex(tex_path: Path, strict_labels: bool = False) -> PaperDAG:
                     _add_soft_dep(nid, item, "proof ref")
                 elif item in proof_label_to_node:
                     _add_soft_dep(nid, proof_label_to_node[item], f"proof inner label {item}")
+                elif item in body_label_to_node:
+                    _add_soft_dep(nid, body_label_to_node[item], f"body inner label {item}")
 
     #   Priority 2: Section / subsection / subsubsection proof linking (hierarchical end spans!)
     sec_starts: list[tuple[int, int, str, int]] = []
@@ -857,6 +858,8 @@ def ingest_latex(tex_path: Path, strict_labels: bool = False) -> PaperDAG:
             for item in _parse_ref_targets("cref", raw_ref, all_known_labels):
                 if item in nodes:
                     _add_soft_dep(nid, item, "statement body ref")
+                elif item in body_label_to_node:
+                    _add_soft_dep(nid, body_label_to_node[item], f"statement inner label {item}")
 
     # Attach header `\cite{...}` ONLY for unproved nodes (attribution citations on proved nodes
     # are recorded in audit_log instead of injecting spurious PREREQUISITE nodes).

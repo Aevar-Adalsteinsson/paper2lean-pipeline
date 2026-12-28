@@ -20,7 +20,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
-import os
 from pathlib import Path
 import random
 import re
@@ -33,13 +32,12 @@ from .formalizer import (
     _collect_local_lake_packages,
     _named_sanity_declaration,
     _resolve_mathlib_imports,
-    is_symlink_or_junction,
-    verify_workspace_toolchain_file,
 )
 from .lean_syntax import (
     count_top_level_declarations,
     extract_declared_name,
     normalize_guillemets,
+    skip_lean_literal_or_ident,
     split_declaration_head,
     strip_lean_comments,
 )
@@ -184,7 +182,10 @@ def _run_lean_probe_raw(
         tf.write(source_code)
         tmp_path = Path(tf.name)
     try:
-        eff_timeout = max(timeout_s, 120) if config.use_mathlib else timeout_s
+        from .verifier import _workspace_declares_mathlib_transitively
+
+        uses_mathlib = config.use_mathlib or _workspace_declares_mathlib_transitively(project_dir)
+        eff_timeout = max(timeout_s, 120) if uses_mathlib else timeout_s
         try:
             base_cmd = _lake_cmd(config, "lean", str(tmp_path.relative_to(project_dir)), forbidden_root=project_dir)
         except FileNotFoundError as exc:
@@ -313,8 +314,21 @@ class Referee:
         if not is_def and prior_defs is None and (project_dir / "Specs" / "Defs.lean").is_file():
             imports = ["import Specs.Defs"]
 
-        # Audit prior_defs & target spec BEFORE running any Lean subprocess
-        audited_prior_defs = list(prior_defs or [])
+        # Audit prior_defs & target spec BEFORE running any Lean subprocess.
+        # When evaluating a dependent DEFINITION with `prior_defs=None`, auto-collect preceding
+        # DEFINITION specs from `dag.topological_order` (since `Specs.Defs` is omitted to avoid collision).
+        if prior_defs is not None:
+            audited_prior_defs = list(prior_defs)
+        elif is_def:
+            audited_prior_defs = []
+            for pid in dag.topological_order:
+                if pid == node.id:
+                    break
+                pnode = dag.nodes.get(pid)
+                if pnode is not None and pnode.kind == NodeKind.DEFINITION and pnode.lean_spec.strip():
+                    audited_prior_defs.append(pnode.lean_spec.strip())
+        else:
+            audited_prior_defs = []
         for idx, pdef in enumerate(audited_prior_defs):
             p_viols = audit_lean_source_text(
                 pdef, f"referee-prior-{idx}", exempt_codes={"FORBIDDEN_INSTANCE"}
@@ -453,6 +467,15 @@ class Referee:
                     f"(not a valid Lean calibration probe): {bad_viols[0]}"
                 )
                 continue
+            bad_decl_name = extract_declared_name(bad_variant)
+            if node.lean_name and bad_decl_name != node.lean_name:
+                report.infra_errors += 1
+                report.planted_missed_indices.append(idx)
+                report.work_orders.append(
+                    f"Referee work order on `{node.id}`: planted error #{idx + 1} declared "
+                    f"`{bad_decl_name}` instead of `{node.lean_name}` (would cause false-positive name mismatch)."
+                )
+                continue
             caught = False
             saw_infra = False
             for rewritten, ax_decl in prepared_all_tests:
@@ -527,17 +550,25 @@ def _expected_refutation_head(node: PaperNode) -> str | None:
         return f"theorem _p2l_refutation{univ} : ¬ ({rest[1:].strip()})"
     depth = 0
     colon_idx = -1
-    for i, ch in enumerate(rest):
+    i = 0
+    n_rest = len(rest)
+    while i < n_rest:
+        nxt_i = skip_lean_literal_or_ident(rest, i)
+        if nxt_i is not None and nxt_i > i:
+            i = nxt_i
+            continue
+        ch = rest[i]
         if ch in "({[":
             depth += 1
         elif ch in ")}]":
             depth = max(0, depth - 1)
         elif depth == 0 and ch == ":":
-            nxt = rest[i + 1] if i + 1 < len(rest) else ""
+            nxt = rest[i + 1] if i + 1 < n_rest else ""
             prev = rest[i - 1] if i > 0 else ""
             if nxt != "=" and prev != ":":
                 colon_idx = i
                 break
+        i += 1
     if colon_idx == -1:
         return None
     binders = rest[:colon_idx].strip()

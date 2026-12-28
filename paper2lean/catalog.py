@@ -18,7 +18,7 @@ import hashlib
 import re
 from typing import Any
 
-from .lean_syntax import split_declaration_head, strip_lean_comments
+from .lean_syntax import strip_lean_comments
 from .models import (
     CatalogEntry,
     FaultSeverity,
@@ -159,6 +159,7 @@ def compute_faithfulness_scores(
         for f in dag.known_faults
         if not f.repaired and f.severity in blocking_severities
     }
+    workspace_globally_blocked = any(nid.startswith("<") for nid in directly_blocked)
 
     # Build effective dependency map combining LaTeX DAG edges AND actual Lean symbol references
     # inside `lean_spec` + `lean_proof` so a faulty definition always caps/blocks every theorem using it.
@@ -191,8 +192,10 @@ def compute_faithfulness_scores(
 
         m = metrics.get(nid, {})
         has_spec = bool(node.lean_spec.strip())
-        if not has_spec:
+        if not has_spec or node.status == NodeStatus.FAILED:
             own_score = 0.0
+            if node.status == NodeStatus.FAILED:
+                directly_blocked.add(nid)
         else:
             # 1. Test ratio (40%): public + held-back tests (NEVER credit unexecuted held_back_tests!)
             tests_total = int(
@@ -202,12 +205,7 @@ def compute_faithfulness_scores(
                 tests_passed = int(m["tests_passed"])
                 test_ratio = (tests_passed / tests_total) if tests_total > 0 else 0.0
             else:
-                if tests_total > 0 and node.status in {
-                    NodeStatus.SPEC_AUDITED,
-                    NodeStatus.SPEC_FROZEN,
-                    NodeStatus.PROVED,
-                    NodeStatus.VERIFIED,
-                }:
+                if tests_total > 0 and node.status == NodeStatus.VERIFIED:
                     pub_passed = len(node.sanity_checks)
                     non_degen = sum(
                         1
@@ -217,7 +215,7 @@ def compute_faithfulness_scores(
                     pub_weight = 1.0 if non_degen > 0 else 0.65
                     # Unexecuted held-back tests count as 0 passed until Referee runs them
                     test_ratio = (pub_passed * pub_weight) / tests_total
-                elif node.status in {NodeStatus.PROVED, NodeStatus.VERIFIED}:
+                elif node.status == NodeStatus.VERIFIED:
                     test_ratio = 0.40
                 else:
                     test_ratio = 0.0
@@ -295,18 +293,12 @@ def compute_faithfulness_scores(
         if node.kind == NodeKind.ASSUMPTION:
             continue
         node.faithfulness_score = scores[nid]
-        is_blocked = nid in blocked_cone
+        is_blocked = workspace_globally_blocked or (nid in blocked_cone)
         has_spec = bool(node.lean_spec.strip())
         if node.kind == NodeKind.DEFINITION:
             node.proof_credited = (
                 not is_blocked
-                and node.status
-                in {
-                    NodeStatus.SPEC_AUDITED,
-                    NodeStatus.SPEC_FROZEN,
-                    NodeStatus.PROVED,
-                    NodeStatus.VERIFIED,
-                }
+                and node.status == NodeStatus.VERIFIED
                 and node.faithfulness_score >= faithfulness_threshold
                 and has_spec
             )

@@ -7,7 +7,6 @@ import io
 import json
 from pathlib import Path
 import re
-from typing import Any
 
 from .cleanup import BallooningFinding, BridgeWorkOrder
 from .config import PipelineConfig
@@ -201,10 +200,43 @@ def export_audit_report(
                 f"- **Axioms Used:** `{axioms_display}`",
             ]
         )
+        if verification.kernel_verdicts:
+            kv_str = ", ".join(
+                f"{_escape_md_cell(k)}={_escape_md_cell(v)}"
+                for k, v in sorted(verification.kernel_verdicts.items())
+            )
+            lines.append(f"- **Kernel Verdicts:** `{kv_str}`")
         for w in verification.warnings:
             lines.append(f"- **Warning:** {_escape_md_cell(w)}")
         for e in verification.errors:
             lines.append(f"- **Error:** {_escape_md_cell(e)}")
+
+    lines.extend(["", "## Known Faults & Work Orders", ""])
+    if dag.known_faults:
+        for fault in dag.known_faults:
+            state_lbl = "REPAIRED" if fault.repaired else "OPEN"
+            lines.append(
+                f"- **[{fault.severity.value.upper()} / {state_lbl} / `{_escape_md_cell(fault.code)}`]** "
+                f"`{_escape_md_cell(fault.node_id)}`: {_escape_md_cell(fault.message)}"
+            )
+    else:
+        lines.append("- *(None)*")
+
+    lines.extend(["", "## Decision Cards & Tribunal Rulings", ""])
+    if dag.decision_cards:
+        for card in dag.decision_cards:
+            chosen = (
+                card.options[card.chosen_index]
+                if (card.chosen_index is not None and 0 <= card.chosen_index < len(card.options))
+                else "(pending)"
+            )
+            lines.append(
+                f"- **`{_escape_md_cell(card.id)}`** (`{_escape_md_cell(card.node_id)}`, "
+                f"decided by `{_escape_md_cell(card.decided_by or 'pending')}`): "
+                f"{_escape_md_cell(card.question)} → *{_escape_md_cell(chosen)}*"
+            )
+    else:
+        lines.append("- *(None)*")
 
     lines.extend(["", "## Code Conciseness & Minimization Summary", ""])
     proved_nodes = [
@@ -409,16 +441,29 @@ def _safe_latex_label(node_id: str) -> str:
 
 
 def _safe_truncate_latex(body: str, limit: int = 420) -> str:
-    """Truncate LaTeX text only at depth-0 prose boundaries outside math/braces."""
+    """Truncate LaTeX text only at depth-0 prose boundaries outside math, braces, and environments."""
     if len(body) <= limit:
         return body
     depth = 0
+    env_depth = 0
     math_mode: str | None = None
     last_safe = -1
     i = 0
     n = len(body)
     while i < n and i <= limit:
         if body[i] == "\\" and i + 1 < n:
+            if body.startswith(r"\begin{", i):
+                close_b = body.find("}", i + 7)
+                if close_b != -1:
+                    env_depth += 1
+                    i = close_b + 1
+                    continue
+            if body.startswith(r"\end{", i):
+                close_e = body.find("}", i + 5)
+                if close_e != -1:
+                    env_depth = max(0, env_depth - 1)
+                    i = close_e + 1
+                    continue
             nxt = body[i + 1]
             if math_mode is None and nxt in {"(", "["}:
                 math_mode = r"\)" if nxt == "(" else r"\]"
@@ -438,7 +483,7 @@ def _safe_truncate_latex(body: str, limit: int = 420) -> str:
             depth += 1
         elif body[i] == "}":
             depth = max(0, depth - 1)
-        elif depth == 0 and math_mode is None and body[i].isspace():
+        elif depth == 0 and env_depth == 0 and math_mode is None and body[i].isspace():
             last_safe = i
         i += 1
     if last_safe > 40:

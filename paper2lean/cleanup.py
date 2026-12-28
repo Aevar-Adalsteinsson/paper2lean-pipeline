@@ -13,11 +13,12 @@ Implements the two library-scale cleanup roles from
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import os
 from pathlib import Path
 import re
 
-from .formalizer import is_reparse_or_escape
-from .lean_syntax import extract_declared_name, split_declaration_head, strip_lean_comments
+from .formalizer import is_reparse_or_escape, is_symlink_or_junction
+from .lean_syntax import split_declaration_head, strip_lean_comments
 from .models import FaultRecord, FaultSeverity, NodeKind, PaperDAG
 from .retrieval import _score_overlap, _tokenize
 
@@ -113,37 +114,47 @@ def scan_ballooning(
             )
         )
 
-    # Also scan `Proofs/Solution.lean` on disk for any uncataloged top-level defs/lemmas
+    # Also scan ALL non-symlink `.lean` files under `Proofs/` on disk for uncataloged top-level defs/lemmas
     if project_dir is not None:
         proofs_dir = project_dir / "Proofs"
-        sol_path = proofs_dir / "Solution.lean"
-        if (
-            not is_reparse_or_escape(proofs_dir, project_dir)
-            and not is_reparse_or_escape(sol_path, proofs_dir)
-            and sol_path.is_file()
-        ):
-            sol_clean = strip_lean_comments(sol_path.read_text(encoding="utf-8", errors="replace"))
-            extra_defs = [m.group(1) for m in _INLINE_DEF_RE.finditer(sol_clean)]
-            extra_lemmas = [
-                m.group(1)
-                for m in _INLINE_AUX_LEMMA_RE.finditer(sol_clean)
-                if m.group(1) not in expected_names
-            ]
-            if extra_defs or extra_lemmas:
-                findings.append(
-                    BallooningFinding(
-                        node_id="<Proofs/Solution.lean>",
-                        lean_name="Proofs.Solution",
-                        proof_lines=len([l for l in sol_clean.splitlines() if l.strip()]),
-                        inline_defs=extra_defs,
-                        inline_lemmas=extra_lemmas,
-                        flagged=True,
-                        recommendation=(
-                            "Uncataloged top-level declarations found in Proofs/Solution.lean; "
-                            "promote definitions to Specs/Defs.lean and catalog helper lemmas."
-                        ),
+        if proofs_dir.is_dir() and not is_reparse_or_escape(proofs_dir, project_dir):
+            for dp_str, dnames, fnames in os.walk(proofs_dir, followlinks=False):
+                dp = Path(dp_str)
+                dnames[:] = [
+                    d for d in sorted(dnames) if not is_reparse_or_escape(dp / d, dp)
+                ]
+                for fn in sorted(fnames):
+                    if not fn.lower().endswith(".lean"):
+                        continue
+                    fp = dp / fn
+                    if is_symlink_or_junction(fp) or not fp.is_file():
+                        continue
+                    rel_posix = fp.relative_to(project_dir).as_posix()
+                    mod_name = ".".join(fp.relative_to(project_dir).with_suffix("").parts)
+                    src_clean = strip_lean_comments(
+                        fp.read_text(encoding="utf-8", errors="replace")
                     )
-                )
+                    extra_defs = [m.group(1) for m in _INLINE_DEF_RE.finditer(src_clean)]
+                    extra_lemmas = [
+                        m.group(1)
+                        for m in _INLINE_AUX_LEMMA_RE.finditer(src_clean)
+                        if m.group(1) not in expected_names
+                    ]
+                    if extra_defs or extra_lemmas:
+                        findings.append(
+                            BallooningFinding(
+                                node_id=f"<{rel_posix}>",
+                                lean_name=mod_name,
+                                proof_lines=len([l for l in src_clean.splitlines() if l.strip()]),
+                                inline_defs=extra_defs,
+                                inline_lemmas=extra_lemmas,
+                                flagged=True,
+                                recommendation=(
+                                    f"Uncataloged top-level declarations found in {rel_posix}; "
+                                    "promote definitions to Specs/Defs.lean and catalog helper lemmas."
+                                ),
+                            )
+                        )
 
     return findings
 
@@ -212,11 +223,23 @@ def scan_overlapping_definitions(
             )
 
     if record_faults:
-        existing_keys = {(f.node_id, f.code, f.source_ref) for f in dag.known_faults}
+        active_keys = {(o.node_id, o.overlaps_with) for o in orders}
+        for existing in dag.known_faults:
+            if (
+                not existing.repaired
+                and existing.code == "COMPARISON_OWED"
+                and existing.message.startswith(("Unify `", "Custom definition `"))
+                and (existing.node_id, existing.source_ref) not in active_keys
+            ):
+                existing.repaired = True
+
+        open_keys = {
+            (f.node_id, f.code, f.source_ref) for f in dag.known_faults if not f.repaired
+        }
         for order in orders:
             key = (order.node_id, "COMPARISON_OWED", order.overlaps_with)
-            if key not in existing_keys:
-                existing_keys.add(key)
+            if key not in open_keys:
+                open_keys.add(key)
                 dag.known_faults.append(
                     FaultRecord(
                         node_id=order.node_id,

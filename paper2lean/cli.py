@@ -11,11 +11,15 @@ from .config import PipelineConfig
 from .formalizer import is_reparse_or_escape
 from .models import PipelineMode
 from .orchestrator import run_pipeline
-from .verifier import is_official_lean_toolchain, verify_lean_project
+from .verifier import (
+    _workspace_declares_mathlib_transitively,
+    is_official_lean_toolchain,
+    verify_lean_project,
+)
 
 
 def _adopt_workspace_toolchain(workspace: Path, cfg: PipelineConfig) -> None:
-    """Read `<workspace>/lean-toolchain` when `--config` is omitted, accepting ONLY official Lean 4 toolchains."""
+    """Read `<workspace>/lean-toolchain` and detect `mathlib` require when `--config` is omitted."""
     tc_file = workspace / "lean-toolchain"
     try:
         if tc_file.is_file() and not is_reparse_or_escape(tc_file, workspace):
@@ -24,6 +28,8 @@ def _adopt_workspace_toolchain(workspace: Path, cfg: PipelineConfig) -> None:
                 cfg.lean_toolchain = lines[0]
     except OSError:
         pass
+    if _workspace_declares_mathlib_transitively(workspace):
+        cfg.use_mathlib = True
 
 
 def main(argv: list[str] | None = None) -> int:

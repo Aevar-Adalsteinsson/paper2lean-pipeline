@@ -61,4 +61,5 @@ junk_value_strict = true
 # Optional independent external Lean 4 kernels for multi-kernel cross-checking (e.g. [["lean4lean", "Proofs.Solution"]])
 extra_kernels = []
 # Minimum faithfulness score (0.0..1.0) required to grant `proof_credited = true` in pinnacles/results.csv
-faithfulness_threshold = 0.0
+# (STANDARD.md Rule 1 default: 0.70)
+faithfulness_threshold = 0.70

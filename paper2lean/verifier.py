@@ -14,6 +14,8 @@ Security architecture (two complementary layers):
 
 from __future__ import annotations
 
+from collections import deque
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,9 +26,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
-from .config import PipelineConfig, _ALLOWED_EXTRA_KERNEL_NAMES, validate_extra_kernel_argv
+from .config import PipelineConfig, validate_extra_kernel_argv
 from .formalizer import (
     _sha256_file,
     compute_specs_digests,
@@ -421,8 +424,8 @@ def _is_allowed_proof_import(
     top_low = mod_name.split(".")[0].lower()
     if top_low in _DISALLOWED_UNIVERSAL_IMPORTS_LOWER:
         return False
-    # Never allow `Specs.Challenge` / `Specs.Sanity` / arbitrary `Specs.*` (case-insensitive on Windows/macOS)
-    if top_low == "specs" and not (mod_name == "Specs.Defs" or mod_name.startswith("Specs.Defs.")):
+    # Never allow `Specs.Challenge` / `Specs.Sanity` / `Specs.Defs.*` / arbitrary `Specs.*` (case-insensitive)
+    if top_low == "specs" and mod_name != "Specs.Defs":
         return False
     safe_extra = tuple(
         p
@@ -598,12 +601,12 @@ def audit_lean_source_text(
                 violations.append(
                     f"FORBIDDEN_SET_OPTION (`set_option {opt_name}`) detected in {label}"
                 )
-            elif enforce_import_allowlist and opt_name in {
+            elif opt_name in {
                 "autoImplicit",
                 "relaxedAutoImplicit",
-            } and opt_val == "true":
+            } and opt_val != "false":
                 violations.append(
-                    f"FORBIDDEN_SET_OPTION (`set_option {opt_name} true` in proof) detected in {label}"
+                    f"FORBIDDEN_SET_OPTION (`set_option {opt_name} {opt_val}`) detected in {label}"
                 )
 
     # 5. Lexer-aware import checks: always ban Lean/Lake/LeanChecker & invalid path segments;
@@ -631,7 +634,11 @@ def static_anti_cheat_audit(
         if not path.is_file():
             violations.append(f"UNEXPECTED_NON_FILE: {path.name} is not a regular file")
             continue
-        raw = path.read_text(encoding="utf-8")
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            violations.append(f"READ_ERROR: could not read {path.name} as UTF-8: {exc}")
+            continue
         violations.extend(
             audit_lean_source_text(
                 raw,
@@ -674,10 +681,16 @@ def _check_lake_dir_safe(project_dir: Path) -> list[str]:
                     violations.append(
                         f"UNEXPECTED_LAKE_DIR: unexpected directory `.lake/{entry.name}` rejected."
                     )
-                elif entry.is_file() and entry.name.lower().endswith(".lean"):
-                    violations.append(
-                        f"UNEXPECTED_LAKE_LEAN_FILE: unexpected Lean file `.lake/{entry.name}` rejected."
-                    )
+                elif not entry.is_dir():
+                    if entry.name.lower().endswith(".lean"):
+                        violations.append(
+                            f"UNEXPECTED_LAKE_LEAN_FILE: unexpected Lean file `.lake/{entry.name}` rejected."
+                        )
+                    else:
+                        violations.append(
+                            f"UNEXPECTED_LAKE_FILE: unexpected file `.lake/{entry.name}` rejected "
+                            "(e.g. `.lake/package-overrides.json` is forbidden)."
+                        )
         except OSError as exc:
             violations.append(f"LAKE_DIR_READ_ERROR: {exc}")
         for sub_clean in ("cache", "config"):
@@ -721,6 +734,8 @@ def _audit_entire_workspace(
     reject any symlink (file or directory) or path escaping `project_dir`."""
     violations: list[str] = _check_lake_dir_safe(project_dir)
     root_resolved = project_dir.resolve()
+    audited_lean_files: list[tuple[Path, Path]] = []
+    audited_proof_modules: set[str] = set()
 
     for dirpath_str, dirnames, filenames in os.walk(project_dir, followlinks=False):
         dirpath = Path(dirpath_str)
@@ -736,7 +751,7 @@ def _audit_entire_workspace(
             if is_reparse_or_escape(dpath, dirpath):
                 violations.append(f"FORBIDDEN_SYMLINK: directory symlink/junction `{rel}` rejected.")
                 dirnames.remove(dname)
-            elif dname.endswith(".lean"):
+            elif dname.lower().endswith(".lean"):
                 violations.append(f"UNEXPECTED_LEAN_DIRECTORY: `{rel}`")
 
         for fname in sorted(filenames):
@@ -752,11 +767,17 @@ def _audit_entire_workspace(
             except OSError:
                 violations.append(f"PATH_ERROR: could not resolve `{rel}`.")
                 continue
-            if not fname.endswith(".lean"):
+            if not fname.lower().endswith(".lean"):
                 continue
 
+            audited_lean_files.append((fpath, rel))
             rel_parts = rel.parts
             rel_lower = tuple(p.lower() for p in rel_parts)
+            if rel_lower == ("proofs.lean",):
+                audited_proof_modules.add("Proofs")
+            elif rel_lower[0] == "proofs":
+                audited_proof_modules.add(".".join(rel.with_suffix("").parts))
+
             if rel_lower == ("specs", "challenge.lean"):
                 violations.extend(static_anti_cheat_audit([fpath], exempt_codes={"FORBIDDEN_SORRY"}))
             elif rel_lower == ("specs", "defs.lean"):
@@ -774,6 +795,19 @@ def _audit_entire_workspace(
                         enforce_import_allowlist=(not is_specs),
                         extra_allowed_imports=extra_allowed_imports,
                     )
+                )
+
+    # Reject phantom `import Proofs` / `import Proofs.<Sub>` that have no audited workspace `.lean` source
+    # (defeats precompiled `.olean` smuggling via `.lake/packages/<pkg>/.lake/build/lib/lean/Proofs/...`)
+    for fpath, rel in audited_lean_files:
+        try:
+            raw_src = fpath.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for mod in extract_imports(raw_src):
+            if mod.split(".")[0].lower() == "proofs" and mod not in audited_proof_modules:
+                violations.append(
+                    f"PHANTOM_PROOF_IMPORT: `{mod}` imported in `{rel.as_posix()}` has no audited workspace `.lean` source file."
                 )
     return violations
 
@@ -811,24 +845,44 @@ def _scan_dir_for_reparse_points(root_dir: Path, label_prefix: str) -> list[str]
     return violations
 
 
-def _collect_local_require_dep_map(project_dir: Path) -> dict[str, Path]:
-    """Recursively collect `{require_name: resolved_dir}` for external local `path` `[[require]]` deps."""
-    proj_resolved = project_dir.resolve()
-    visited: set[Path] = set()
-    by_name: dict[str, Path] = {}
+def _has_reparse_prefix(base_dir: Path, rel_parts: tuple[str, ...]) -> bool:
+    """True if any component along `base_dir / rel_parts[0] / ...` is a symlink/junction/escape."""
+    cur = base_dir
+    for part in rel_parts:
+        nxt = cur / part
+        if not nxt.exists() and not is_symlink_or_junction(nxt):
+            return False
+        if is_reparse_or_escape(nxt, cur):
+            return True
+        cur = nxt
+    return False
 
-    def _walk_toml(pkg_dir: Path) -> None:
+
+def _collect_local_require_dep_map(project_dir: Path) -> dict[str, Path]:
+    """Breadth-first collect `{require_name: resolved_dir}` for external local `path` `[[require]]` deps.
+
+    Matches Lake v4.37's `Resolve.lean` precedence: reverse-order (`foldrM` / `.reverse`) per
+    package with exact case-sensitive `Lean.Name` equality so shallower/later-listed requires win.
+    """
+    proj_resolved = project_dir.resolve()
+    visited_dirs: set[Path] = {proj_resolved}
+    seen_names_exact: set[str] = set()
+    by_name: dict[str, Path] = {}
+    queue: deque[Path] = deque([project_dir])
+
+    while queue:
+        pkg_dir = queue.popleft()
         lf = pkg_dir / "lakefile.toml"
         if is_reparse_or_escape(lf, pkg_dir) or not lf.is_file():
-            return
+            continue
         try:
             raw = tomllib.loads(lf.read_text(encoding="utf-8"))
         except (OSError, tomllib.TOMLDecodeError):
-            return
+            continue
         reqs = raw.get("require") if isinstance(raw, dict) else None
         if not isinstance(reqs, list):
-            return
-        for req in reqs:
+            continue
+        for req in reversed(reqs):
             if not isinstance(req, dict):
                 continue
             rname = req.get("name")
@@ -839,6 +893,9 @@ def _collect_local_require_dep_map(project_dir: Path) -> dict[str, Path]:
                 or not isinstance(rpath, str)
                 or not rpath.strip()
             ):
+                continue
+            rname_str = str(rname)
+            if rname_str in seen_names_exact:
                 continue
             raw_p = Path(rpath)
             dep_path = (pkg_dir / raw_p) if not raw_p.is_absolute() else raw_p
@@ -852,19 +909,52 @@ def _collect_local_require_dep_map(project_dir: Path) -> dict[str, Path]:
                 continue
             if not dep_resolved.is_dir():
                 continue
-            by_name.setdefault(str(rname), dep_resolved)
-            if dep_resolved in visited:
-                continue
-            visited.add(dep_resolved)
-            _walk_toml(dep_resolved)
+            seen_names_exact.add(rname_str)
+            by_name[rname_str] = dep_resolved
+            if dep_resolved not in visited_dirs:
+                visited_dirs.add(dep_resolved)
+                queue.append(dep_resolved)
 
-    _walk_toml(project_dir)
     return by_name
 
 
 def _collect_local_require_dep_dirs(project_dir: Path) -> list[Path]:
     """Recursively collect deduplicated resolved external local `path` `[[require]]` dependency roots."""
     return list(dict.fromkeys(_collect_local_require_dep_map(project_dir).values()))
+
+
+def _lakefile_declares_official_mathlib(pkg_dir: Path) -> bool:
+    """True if `pkg_dir/lakefile.toml` declares the official `leanprover-community/mathlib` require."""
+    lf = pkg_dir / "lakefile.toml"
+    if not lf.is_file() or is_reparse_or_escape(lf, pkg_dir):
+        return False
+    try:
+        raw = tomllib.loads(lf.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    reqs = raw.get("require") if isinstance(raw, dict) else None
+    if not isinstance(reqs, list):
+        return False
+    for r in reqs:
+        if (
+            isinstance(r, dict)
+            and r.get("name") == "mathlib"
+            and set(r.keys()) == {"name", "scope", "rev"}
+            and r.get("scope") == "leanprover-community"
+            and _is_safe_lake_token(r.get("rev"))
+        ):
+            return True
+    return False
+
+
+def _workspace_declares_mathlib_transitively(project_dir: Path) -> bool:
+    """True if root `lakefile.toml` or any audited local `path` dependency declares official `mathlib`."""
+    if _lakefile_declares_official_mathlib(project_dir):
+        return True
+    return any(
+        _lakefile_declares_official_mathlib(dep_dir)
+        for dep_dir in _collect_local_require_dep_dirs(project_dir)
+    )
 
 
 def _purge_build_dir_safely(build_dir: Path, label: str) -> list[str]:
@@ -886,25 +976,29 @@ def _purge_build_dir_safely(build_dir: Path, label: str) -> list[str]:
 
 
 def _clean_local_build_artifacts(project_dir: Path) -> list[str]:
-    """Fail-closed purge of `.lake/build` AND every local `path` `[[require]]` dependency's
-    `.lake/build` (so all local `.olean`s compile fresh from audited source), while refusing
-    any nested symlink/NTFS junction and preserving sibling `.lake/packages/`."""
+    """Fail-closed purge of `.lake/{build,config,cache}` AND every local `path` `[[require]]`
+    dependency's `.lake/{build,config,cache}` (preventing precompiled `lakefile.olean` / cache
+    poisoning while preserving sibling `.lake/packages/`)."""
     lake_viols = _check_lake_dir_safe(project_dir)
     if lake_viols:
         return lake_viols
-    errs = _purge_build_dir_safely(project_dir / ".lake" / "build", ".lake/build")
-    if errs:
-        return errs
+    for sub_name in ("build", "config", "cache"):
+        errs = _purge_build_dir_safely(project_dir / ".lake" / sub_name, f".lake/{sub_name}")
+        if errs:
+            return errs
     for dep_dir in _collect_local_require_dep_dirs(project_dir):
         dep_lake = dep_dir / ".lake"
         if is_reparse_or_escape(dep_lake, dep_dir):
             return [f"FORBIDDEN_SYMLINK: local dependency `{dep_dir.name}` `.lake` is a symlink/junction."]
-        dep_build = dep_lake / "build"
-        if is_reparse_or_escape(dep_build, dep_lake):
-            return [f"FORBIDDEN_SYMLINK: local dependency `{dep_dir.name}` `.lake/build` is a symlink/junction."]
-        dep_errs = _purge_build_dir_safely(dep_build, f"{dep_dir.name}/.lake/build")
-        if dep_errs:
-            return dep_errs
+        for sub_name in ("build", "config", "cache"):
+            dep_sub = dep_lake / sub_name
+            if is_reparse_or_escape(dep_sub, dep_lake):
+                return [
+                    f"FORBIDDEN_SYMLINK: local dependency `{dep_dir.name}` `.lake/{sub_name}` is a symlink/junction."
+                ]
+            dep_errs = _purge_build_dir_safely(dep_sub, f"{dep_dir.name}/.lake/{sub_name}")
+            if dep_errs:
+                return dep_errs
     return []
 
 
@@ -918,7 +1012,7 @@ def _discover_local_lean_modules(project_dir: Path) -> list[str]:
             dirpath = Path(dirpath_str)
             dirnames[:] = [d for d in sorted(dirnames) if not is_reparse_or_escape(dirpath / d, dirpath)]
             for fname in sorted(filenames):
-                if not fname.endswith(".lean"):
+                if not fname.lower().endswith(".lean"):
                     continue
                 p = dirpath / fname
                 if is_symlink_or_junction(p) or not p.is_file():
@@ -1027,6 +1121,10 @@ def _maybe_sandbox_cmd(
     lake_dir = str((project_dir / ".lake").resolve())
     packages_dir = project_dir / ".lake" / "packages"
     lake_bind_flag = "--ro-bind" if ro_lake else "--bind"
+    local_dep_dirs = sorted(
+        _collect_local_require_dep_dirs(project_dir),
+        key=lambda d: len(d.parts),
+    )
     bwrap_args = [
         bwrap,
         "--ro-bind",
@@ -1038,13 +1136,23 @@ def _maybe_sandbox_cmd(
         "/proc",
         "--tmpfs",
         "/tmp",
-        "--ro-bind",
-        proj_resolved,
-        proj_resolved,
-        lake_bind_flag,
-        lake_dir,
-        lake_dir,
     ]
+    # Unconditionally re-expose audited local `path` dependencies read-only AFTER `--tmpfs /tmp`
+    # and BEFORE `project_dir`, so deps living under `/tmp` remain visible to both `lake build`
+    # and read-only probes/checkers while never masking `project_dir/.lake`.
+    for dep_dir in local_dep_dirs:
+        dep_resolved = str(dep_dir.resolve())
+        bwrap_args.extend(["--ro-bind", dep_resolved, dep_resolved])
+    bwrap_args.extend(
+        [
+            "--ro-bind",
+            proj_resolved,
+            proj_resolved,
+            lake_bind_flag,
+            lake_dir,
+            lake_dir,
+        ]
+    )
     if packages_dir.is_dir() and not is_reparse_or_escape(packages_dir, project_dir / ".lake"):
         pkg_resolved = str(packages_dir.resolve())
         bwrap_args.extend(["--ro-bind", pkg_resolved, pkg_resolved])
@@ -1052,7 +1160,7 @@ def _maybe_sandbox_cmd(
         # Bind each audited local `path` dependency's `<dep>/.lake` writable so `lake build` can
         # emit freshly compiled `.olean`s inside `bwrap` while `<dep>` sources AND `<dep>/.lake/packages`
         # remain read-only.
-        for dep_dir in _collect_local_require_dep_dirs(project_dir):
+        for dep_dir in local_dep_dirs:
             dep_lake = dep_dir / ".lake"
             if is_reparse_or_escape(dep_lake, dep_dir):
                 raise ValueError(
@@ -1074,6 +1182,7 @@ def _run_subprocess(
     cwd: Path,
     timeout: int,
     stdin_text: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     popen_kwargs: dict = {
         "cwd": cwd,
@@ -1084,6 +1193,8 @@ def _run_subprocess(
         "encoding": "utf-8",
         "errors": "replace",
     }
+    if env is not None:
+        popen_kwargs["env"] = env
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
     try:
@@ -1116,6 +1227,53 @@ def _run_subprocess(
         except Exception:
             pass
         return 124, "", f"Command timed out after {timeout}s: {' '.join(cmd)}"
+
+
+def _run_subprocess_bytes(
+    cmd: list[str],
+    cwd: Path,
+    timeout: int,
+    env: dict[str, str] | None = None,
+) -> tuple[int, bytes, bytes]:
+    popen_kwargs: dict = {
+        "cwd": cwd,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if env is not None:
+        popen_kwargs["env"] = env
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+    except OSError as exc:
+        return 127, b"", f"Failed to execute {' '.join(cmd)}: {exc}".encode("utf-8", errors="replace")
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode or 0, out, err
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            taskkill_exe = (
+                Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+            )
+            if taskkill_exe.is_file():
+                subprocess.run(
+                    [str(taskkill_exe), "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    check=False,
+                )
+            else:
+                proc.kill()
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        return 124, b"", f"Command timed out after {timeout}s".encode("utf-8", errors="replace")
 
 
 def _resolve_toolchain_bin_dir(config: PipelineConfig, forbidden_root: Path) -> Path | None:
@@ -1263,6 +1421,9 @@ _ALLOWED_LAKEFILE_TOP_KEYS: frozenset[str] = frozenset(
     {"name", "version", "defaultTargets", "leanOptions", "lean_lib", "require"}
 )
 _SAFE_LAKE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+_RESERVED_LOCAL_LIB_ROOTS_LOWER: frozenset[str] = frozenset(
+    {"specs", "proofs", "mathlib", "lean", "lake", "leanchecker", "init", "std", "batteries"}
+)
 
 
 def _is_safe_lake_token(val: object) -> bool:
@@ -1275,20 +1436,48 @@ def _is_safe_lake_token(val: object) -> bool:
     )
 
 
+def _validate_dep_lib_ident(raw_val: object, allow_glob_suffix: bool = False) -> str | None:
+    """Return an error reason if a local dep `[[lean_lib]]` name/root/glob is non-string,
+    guillemet-escaped, malformed, or collides with reserved workspace/system/stdlib roots."""
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        return f"must be a non-empty string, got {raw_val!r}"
+    if "«" in raw_val or "»" in raw_val or any(ch.isspace() for ch in raw_val):
+        return f"guillemet-escaped or whitespace identifier `{raw_val}` rejected"
+    core = raw_val
+    if allow_glob_suffix:
+        if core.endswith(".*") or core.endswith(".+"):
+            core = core[:-2]
+    if not is_valid_lean_ident(core):
+        return f"invalid Lean module identifier `{raw_val}`"
+    top_low = core.split(".")[0].lower()
+    if top_low in _RESERVED_LOCAL_LIB_ROOTS_LOWER:
+        return f"collides with reserved root `{top_low}` (`{raw_val}`)"
+    return None
+
+
 def _audit_local_dep_package(
     dep_dir: Path,
     dep_name: str,
     visited: set[Path],
     project_dir: Path | None = None,
+    verify_packages_git: bool = True,
+    seen_names_exact: set[str] | None = None,
+    seen_names_lower: dict[str, str] | None = None,
+    bfs_queue: deque[tuple[Path, str]] | None = None,
 ) -> list[str]:
-    """Recursively validate a local `path` Lake dependency's `lakefile.toml`, scan `<dep>/.lake`
-    for symlinks/junctions (regular `<dep>/.lake/build` is purged by `_clean_local_build_artifacts`),
-    and statically audit all its `.lean` files."""
+    """Validate a local `path` Lake dependency's `lakefile.toml`, `lean-toolchain`, `<dep>/.lake`,
+    nested manifests/packages, and all its `.lean` source files.
+
+    Matches Lake v4.37's `Resolve.lean` reverse-order (`reversed(reqs)`) exact-name BFS resolution,
+    while fail-closed rejecting cross-package case collisions (`CASE_COLLISION_REQUIRE`).
+    """
     errs: list[str] = []
     dep_resolved = dep_dir.resolve()
     if dep_resolved in visited:
         return errs
     visited.add(dep_resolved)
+    claimed_exact = seen_names_exact if seen_names_exact is not None else set()
+    claimed_lower = seen_names_lower if seen_names_lower is not None else {}
 
     if project_dir is not None:
         proj_resolved = project_dir.resolve()
@@ -1304,14 +1493,29 @@ def _audit_local_dep_package(
             f"ROGUE_REQUIRE_LAKEFILE_LEAN: local dependency `{dep_name}` contains executable `lakefile.lean`."
         ]
 
-    # Reject symlinks/junctions anywhere under `<dep>/.lake` (regular `<dep>/.lake/build` is
-    # purged by `_clean_local_build_artifacts` before Stage 6 rebuilds so Stage 5->6, `--resume`,
-    # and repeated `verify` all work cleanly while still compiling fresh from audited `.lean` source).
+    dep_tc_err = verify_workspace_toolchain_file(dep_resolved)
+    if dep_tc_err:
+        errs.append(f"DEP_TOOLCHAIN({dep_name}): {dep_tc_err}")
+
+    # Reject symlinks/junctions under `<dep>/.lake/` (for `<dep>/.lake/packages/`, delegate to
+    # `_verify_lake_packages_on_disk` so authenticated upstream doc symlinks like
+    # `batteries/docs/README.md` work identically on Linux/macOS and Windows).
     dep_lake = dep_resolved / ".lake"
     if is_reparse_or_escape(dep_lake, dep_resolved):
         return [f"FORBIDDEN_SYMLINK: local dependency `{dep_name}` `.lake` must not be a symlink/junction."]
     if dep_lake.exists():
-        errs.extend(_scan_dir_for_reparse_points(dep_lake, f"dep:{dep_name}/.lake"))
+        for lake_err in _check_lake_dir_safe(dep_resolved):
+            errs.append(f"DEP_LAKE({dep_name}): {lake_err}")
+        try:
+            for sub in sorted(dep_lake.iterdir(), key=lambda p: p.name):
+                if is_reparse_or_escape(sub, dep_lake):
+                    errs.append(
+                        f"FORBIDDEN_SYMLINK: local dependency `{dep_name}` `.lake/{sub.name}` must not be a symlink/junction."
+                    )
+                elif sub.is_dir() and sub.name.lower() != "packages":
+                    errs.extend(_scan_dir_for_reparse_points(sub, f"dep:{dep_name}/.lake/{sub.name}"))
+        except OSError as exc:
+            errs.append(f"DEP_LAKE_READ_ERROR({dep_name}): {exc}")
 
     dep_lf = dep_resolved / "lakefile.toml"
     if is_reparse_or_escape(dep_lf, dep_resolved) or not dep_lf.is_file():
@@ -1329,78 +1533,171 @@ def _audit_local_dep_package(
     if unknown_top:
         errs.append(f"DISALLOWED_REQUIRE_LAKEFILE_KEYS: `{dep_name}` has unexpected keys {unknown_top}")
 
+    dep_targets = dep_raw.get("defaultTargets")
+    if dep_targets is not None:
+        if not isinstance(dep_targets, list):
+            errs.append(f"INVALID_REQUIRE_TARGETS: `{dep_name}` `defaultTargets` must be a list.")
+        else:
+            for t in dep_targets:
+                bad_t = _validate_dep_lib_ident(t, allow_glob_suffix=False)
+                if bad_t:
+                    errs.append(f"DISALLOWED_REQUIRE_TARGET: `{dep_name}` target `{t!r}`: {bad_t}.")
+
     dep_opts = dep_raw.get("leanOptions")
-    if isinstance(dep_opts, dict):
-        for ok in dep_opts:
-            if ok not in _ALLOWED_SET_OPTION_NAMES and not ok.startswith(_ALLOWED_SET_OPTION_PREFIXES):
-                errs.append(f"DISALLOWED_REQUIRE_OPTION: `{dep_name}` sets disallowed `leanOptions.{ok}`.")
+    if dep_opts is not None:
+        if not isinstance(dep_opts, dict):
+            errs.append(
+                f"INVALID_REQUIRE_LEAN_OPTIONS: `{dep_name}` `leanOptions` must be a TOML table (arrays rejected)."
+            )
+        else:
+            for ok, ov in dep_opts.items():
+                if not isinstance(ov, (bool, int, str)):
+                    errs.append(
+                        f"DISALLOWED_REQUIRE_OPTION: `{dep_name}` `leanOptions.{ok}` must be a scalar."
+                    )
+                elif (
+                    "«" in ok
+                    or "»" in ok
+                    or (ok not in _ALLOWED_SET_OPTION_NAMES and not ok.startswith(_ALLOWED_SET_OPTION_PREFIXES))
+                ):
+                    errs.append(f"DISALLOWED_REQUIRE_OPTION: `{dep_name}` sets disallowed `leanOptions.{ok}`.")
+                elif ok in {"autoImplicit", "relaxedAutoImplicit"} and ov is not False:
+                    errs.append(
+                        f"UNSAFE_REQUIRE_OPTION: `{dep_name}` must not enable `leanOptions.{ok} = {ov!r}`."
+                    )
 
     dep_libs = dep_raw.get("lean_lib")
-    if isinstance(dep_libs, list):
-        for lib in dep_libs:
-            if not isinstance(lib, dict):
-                errs.append(f"INVALID_REQUIRE_LIB: `{dep_name}` has non-table `[[lean_lib]]`.")
-                continue
-            bad_lib_keys = sorted(set(lib.keys()) - {"name", "roots", "globs"})
-            if bad_lib_keys:
-                errs.append(
-                    f"DISALLOWED_REQUIRE_LIB_KEYS: `{dep_name}` `[[lean_lib]]` specifies {bad_lib_keys}."
-                )
-            lname = lib.get("name")
-            if isinstance(lname, str) and lname.split(".")[0].lower() in {"specs", "proofs", "mathlib"}:
-                errs.append(
-                    f"DISALLOWED_REQUIRE_LIB_NAME: `{dep_name}` library `{lname}` collides with reserved `Specs`/`Proofs`/`Mathlib`."
-                )
-            roots = lib.get("roots")
-            if isinstance(roots, list):
-                for r in roots:
-                    if isinstance(r, str) and r.split(".")[0].lower() in {"specs", "proofs", "mathlib"}:
+    if dep_libs is not None:
+        if not isinstance(dep_libs, list):
+            errs.append(f"INVALID_REQUIRE_LIB: `{dep_name}` `lean_lib` must be a list of tables.")
+        else:
+            for lib in dep_libs:
+                if not isinstance(lib, dict):
+                    errs.append(f"INVALID_REQUIRE_LIB: `{dep_name}` has non-table `[[lean_lib]]`.")
+                    continue
+                bad_lib_keys = sorted(set(lib.keys()) - {"name", "roots", "globs"})
+                if bad_lib_keys:
+                    errs.append(
+                        f"DISALLOWED_REQUIRE_LIB_KEYS: `{dep_name}` `[[lean_lib]]` specifies {bad_lib_keys}."
+                    )
+                lname = lib.get("name")
+                bad_lname = _validate_dep_lib_ident(lname, allow_glob_suffix=False)
+                if bad_lname:
+                    errs.append(
+                        f"DISALLOWED_REQUIRE_LIB_NAME: `{dep_name}` library `{lname!r}`: {bad_lname}."
+                    )
+                roots = lib.get("roots")
+                if roots is not None:
+                    if not isinstance(roots, list):
                         errs.append(
-                            f"DISALLOWED_REQUIRE_LIB_ROOT: `{dep_name}` root `{r}` collides with reserved `Specs`/`Proofs`/`Mathlib`."
+                            f"INVALID_REQUIRE_LIB_ROOTS: `{dep_name}` `roots` must be a list of strings."
                         )
-            globs = lib.get("globs")
-            if isinstance(globs, list):
-                for g in globs:
-                    if isinstance(g, str) and g.split(".")[0].lower() in {"specs", "proofs", "mathlib"}:
+                    else:
+                        for r in roots:
+                            bad_r = _validate_dep_lib_ident(r, allow_glob_suffix=False)
+                            if bad_r:
+                                errs.append(
+                                    f"DISALLOWED_REQUIRE_LIB_ROOT: `{dep_name}` root `{r!r}`: {bad_r}."
+                                )
+                globs = lib.get("globs")
+                if globs is not None:
+                    # Lake's `DecodeToml (Array Glob)` accepts both array and singleton string; validate both!
+                    if isinstance(globs, str):
+                        glob_items: list[object] = [globs]
+                    elif isinstance(globs, list):
+                        glob_items = globs
+                    else:
                         errs.append(
-                            f"DISALLOWED_REQUIRE_LIB_GLOB: `{dep_name}` glob `{g}` collides with reserved `Specs`/`Proofs`/`Mathlib`."
+                            f"INVALID_REQUIRE_LIB_GLOBS: `{dep_name}` `globs` must be a string or list of strings."
                         )
+                        glob_items = []
+                    for g in glob_items:
+                        bad_g = _validate_dep_lib_ident(g, allow_glob_suffix=True)
+                        if bad_g:
+                            errs.append(
+                                f"DISALLOWED_REQUIRE_LIB_GLOB: `{dep_name}` glob `{g!r}`: {bad_g}."
+                            )
 
     dep_reqs = dep_raw.get("require")
     if dep_reqs is not None:
         if not isinstance(dep_reqs, list):
             errs.append(f"INVALID_REQUIRE_NESTED: `{dep_name}` `require` must be a list.")
         else:
-            for sub_req in dep_reqs:
+            local_req_names_lower: set[str] = set()
+            for sub_req in reversed(dep_reqs):
                 if not isinstance(sub_req, dict):
                     errs.append(f"INVALID_REQUIRE_NESTED: `{dep_name}` contains non-table require.")
                     continue
                 sname = sub_req.get("name")
+                if not _is_safe_lake_token(sname):
+                    errs.append(f"DISALLOWED_REQUIRE_NESTED: `{dep_name}` specifies unsafe require `{sname!r}`.")
+                    continue
+                sname_str = str(sname)
+                sname_low = sname_str.lower()
+                if sname_low in local_req_names_lower:
+                    errs.append(
+                        f"DUPLICATE_REQUIRE_NESTED: `{dep_name}` declares duplicate require `{sname_str}` (case-insensitive)."
+                    )
+                    continue
+                local_req_names_lower.add(sname_low)
                 skeys = set(sub_req.keys())
-                if sname == "mathlib":
+                if sname_str == "mathlib":
                     if (
                         skeys != {"name", "scope", "rev"}
                         or sub_req.get("scope") != "leanprover-community"
                         or not _is_safe_lake_token(sub_req.get("rev"))
                     ):
                         errs.append(f"UNTRUSTED_REQUIRE_NESTED: `{dep_name}` has unsafe mathlib require.")
-                elif _is_safe_lake_token(sname) and skeys == {"name", "path"} and isinstance(sub_req.get("path"), str):
+                elif (
+                    sname_low not in _RESERVED_LOCAL_LIB_ROOTS_LOWER
+                    and skeys == {"name", "path"}
+                    and isinstance(sub_req.get("path"), str)
+                    and sub_req["path"].strip()
+                ):
+                    if sname_str in claimed_exact:
+                        # Exact-name override by a shallower/earlier reverse-BFS `[[require]]` (matches Lake)
+                        continue
+                    if sname_low in claimed_lower:
+                        errs.append(
+                            f"CASE_COLLISION_REQUIRE: `{dep_name}` require `{sname_str}` collides case-insensitively with `{claimed_lower[sname_low]}`."
+                        )
+                        continue
                     sp = Path(sub_req["path"])
                     sub_dir = (dep_resolved / sp) if not sp.is_absolute() else sp
                     if is_symlink_or_junction(sub_dir):
-                        errs.append(f"FORBIDDEN_SYMLINK: `{dep_name}` nested require `{sname}` is a symlink.")
+                        errs.append(f"FORBIDDEN_SYMLINK: `{dep_name}` nested require `{sname_str}` is a symlink.")
                     else:
-                        errs.extend(
-                            _audit_local_dep_package(sub_dir, f"{dep_name}/{sname}", visited, project_dir)
-                        )
+                        claimed_exact.add(sname_str)
+                        claimed_lower[sname_low] = sname_str
+                        if bfs_queue is not None:
+                            bfs_queue.append((sub_dir, f"{dep_name}/{sname_str}"))
+                        else:
+                            errs.extend(
+                                _audit_local_dep_package(
+                                    sub_dir,
+                                    f"{dep_name}/{sname_str}",
+                                    visited,
+                                    project_dir,
+                                    verify_packages_git=verify_packages_git,
+                                    seen_names_exact=claimed_exact,
+                                    seen_names_lower=claimed_lower,
+                                )
+                            )
                 else:
                     errs.append(f"DISALLOWED_REQUIRE_NESTED: `{dep_name}` specifies disallowed require `{sname!r}`.")
 
-    # Validate nested `<dep>/lake-manifest.json` if present (Lake reads it when resolving transitive deps)
+    # Validate nested `<dep>/lake-manifest.json` & `<dep>/.lake/packages/` if present
     dep_manifest = dep_resolved / "lake-manifest.json"
+    dep_mf_errs: list[str] = []
     if dep_manifest.exists() or is_symlink_or_junction(dep_manifest):
-        for mf_err in _validate_lake_manifest_json(dep_resolved):
+        dep_mf_errs = _validate_lake_manifest_json(dep_resolved)
+        for mf_err in dep_mf_errs:
             errs.append(f"DEP_MANIFEST({dep_name}): {mf_err}")
+    if not dep_mf_errs:
+        for pkg_err in _verify_lake_packages_on_disk(
+            dep_resolved, verify_git_checkout=verify_packages_git
+        ):
+            errs.append(f"DEP_PACKAGES({dep_name}): {pkg_err}")
 
     # Audit every `.lean` source file in the local dependency (excluding `.lake/`) and reject symlinks
     for dirpath_str, dirnames, filenames in os.walk(dep_resolved, followlinks=False):
@@ -1425,11 +1722,11 @@ def _audit_local_dep_package(
             if is_symlink_or_junction(fp):
                 errs.append(f"FORBIDDEN_SYMLINK: local dependency `{dep_name}` contains symlink `{rel}`.")
                 continue
-            if not fname.endswith(".lean") or not fp.is_file():
+            if not fname.lower().endswith(".lean") or not fp.is_file():
                 continue
             try:
                 raw_src = fp.read_text(encoding="utf-8")
-            except OSError as exc:
+            except (OSError, UnicodeDecodeError) as exc:
                 errs.append(f"REQUIRE_READ_ERROR: `{dep_name}/{rel}`: {exc}")
                 continue
             errs.extend(
@@ -1442,7 +1739,10 @@ def _audit_local_dep_package(
     return errs
 
 
-def _validate_lakefile_toml(project_dir: Path) -> list[str]:
+def _validate_lakefile_toml(
+    project_dir: Path,
+    verify_packages_git: bool = True,
+) -> list[str]:
     """Fail-closed positive schema allowlist for `lakefile.toml` (prevents `srcDir` redirection
     into `.lake/`, rogue `moreLeanArgs`/`extern_lib`/`script`, and `.lake/`-hidden `[[require]]`)."""
     errs: list[str] = []
@@ -1451,7 +1751,7 @@ def _validate_lakefile_toml(project_dir: Path) -> list[str]:
         return ["MISSING_OR_UNSAFE_LAKEFILE: `lakefile.toml` must be a regular non-symlink file."]
     try:
         raw = tomllib.loads(lf.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         return [f"MALFORMED_LAKEFILE_TOML: {exc}"]
     if not isinstance(raw, dict):
         return ["MALFORMED_LAKEFILE_TOML: root must be a table."]
@@ -1475,8 +1775,14 @@ def _validate_lakefile_toml(project_dir: Path) -> list[str]:
             errs.append(
                 "UNSAFE_LAKEFILE_LEAN_OPTIONS: `autoImplicit = false` and `relaxedAutoImplicit = false` are required."
             )
-        for ok in lean_opts:
-            if ok not in _ALLOWED_SET_OPTION_NAMES and not ok.startswith(_ALLOWED_SET_OPTION_PREFIXES):
+        for ok, ov in lean_opts.items():
+            if not isinstance(ov, (bool, int, str)):
+                errs.append(f"DISALLOWED_LAKEFILE_OPTION: `leanOptions.{ok}` must be a scalar.")
+            elif (
+                "«" in ok
+                or "»" in ok
+                or (ok not in _ALLOWED_SET_OPTION_NAMES and not ok.startswith(_ALLOWED_SET_OPTION_PREFIXES))
+            ):
                 errs.append(f"DISALLOWED_LAKEFILE_OPTION: `leanOptions.{ok}` is not permitted.")
 
     libs = raw.get("lean_lib")
@@ -1508,7 +1814,12 @@ def _validate_lakefile_toml(project_dir: Path) -> list[str]:
             errs.append("INVALID_LAKEFILE_REQUIRE: `require` must be an array of tables.")
         else:
             proj_resolved = project_dir.resolve()
-            for req in reqs:
+            root_req_names_lower: set[str] = set()
+            seen_names_exact: set[str] = set()
+            seen_names_lower: dict[str, str] = {}
+            visited_dirs: set[Path] = {proj_resolved}
+            bfs_queue: deque[tuple[Path, str]] = deque()
+            for req in reversed(reqs):
                 if not isinstance(req, dict):
                     errs.append("INVALID_LAKEFILE_REQUIRE: each `[[require]]` entry must be a table.")
                     continue
@@ -1516,8 +1827,16 @@ def _validate_lakefile_toml(project_dir: Path) -> list[str]:
                 if not _is_safe_lake_token(rname):
                     errs.append(f"INVALID_LAKEFILE_REQUIRE_NAME: {rname!r}")
                     continue
+                rname_str = str(rname)
+                rname_low = rname_str.lower()
+                if rname_low in root_req_names_lower:
+                    errs.append(
+                        f"DUPLICATE_LAKEFILE_REQUIRE: duplicate `[[require]]` `{rname_str}` (case-insensitive)."
+                    )
+                    continue
+                root_req_names_lower.add(rname_low)
                 rkeys = set(req.keys())
-                if rname == "mathlib":
+                if rname_str == "mathlib":
                     if rkeys != {"name", "scope", "rev"}:
                         errs.append(f"DISALLOWED_MATHLIB_REQUIRE_KEYS: {sorted(rkeys)}")
                     elif req.get("scope") != "leanprover-community":
@@ -1525,43 +1844,63 @@ def _validate_lakefile_toml(project_dir: Path) -> list[str]:
                     elif not _is_safe_lake_token(req.get("rev")):
                         errs.append(f"INVALID_MATHLIB_REV: {req.get('rev')!r}")
                 else:
-                    if rname.lower() in _DISALLOWED_EXTRA_IMPORT_ROOTS_LOWER:
-                        errs.append(f"DISALLOWED_REQUIRE_NAME: `{rname}` is reserved.")
+                    if rname_low in _DISALLOWED_EXTRA_IMPORT_ROOTS_LOWER or rname_low in _RESERVED_LOCAL_LIB_ROOTS_LOWER:
+                        errs.append(f"DISALLOWED_REQUIRE_NAME: `{rname_str}` is reserved.")
                     elif rkeys != {"name", "path"}:
                         errs.append(
-                            f"DISALLOWED_REQUIRE_KEYS: non-mathlib require `{rname}` may only specify `name` and local `path`, got {sorted(rkeys)}."
+                            f"DISALLOWED_REQUIRE_KEYS: non-mathlib require `{rname_str}` may only specify `name` and local `path`, got {sorted(rkeys)}."
                         )
                     else:
                         rpath = req.get("path")
                         if not isinstance(rpath, str) or not rpath.strip():
-                            errs.append(f"INVALID_REQUIRE_PATH: empty path for `{rname}`.")
+                            errs.append(f"INVALID_REQUIRE_PATH: empty path for `{rname_str}`.")
                             continue
                         raw_p = Path(rpath)
                         dep_path = (project_dir / raw_p) if not raw_p.is_absolute() else raw_p
                         try:
                             dep_resolved = dep_path.resolve()
                         except OSError as exc:
-                            errs.append(f"UNRESOLVABLE_REQUIRE_PATH: `{rname}` ({exc})")
+                            errs.append(f"UNRESOLVABLE_REQUIRE_PATH: `{rname_str}` ({exc})")
                             continue
                         if dep_resolved == proj_resolved or dep_resolved.is_relative_to(proj_resolved):
                             errs.append(
-                                f"UNSAFE_REQUIRE_PATH: require `{rname}` path `{rpath}` must not point inside workspace or `.lake/`."
+                                f"UNSAFE_REQUIRE_PATH: require `{rname_str}` path `{rpath}` must not point inside workspace or `.lake/`."
                             )
                         elif is_symlink_or_junction(dep_path):
-                            errs.append(f"FORBIDDEN_SYMLINK: require `{rname}` path must not be a symlink/junction.")
+                            errs.append(f"FORBIDDEN_SYMLINK: require `{rname_str}` path must not be a symlink/junction.")
                         elif (dep_resolved / "lakefile.lean").exists() or is_symlink_or_junction(
                             dep_resolved / "lakefile.lean"
                         ):
                             errs.append(
-                                f"ROGUE_REQUIRE_LAKEFILE_LEAN: local dependency `{rname}` contains executable `lakefile.lean`."
+                                f"ROGUE_REQUIRE_LAKEFILE_LEAN: local dependency `{rname_str}` contains executable `lakefile.lean`."
                             )
                         else:
-                            errs.extend(_audit_local_dep_package(dep_resolved, rname, set(), project_dir))
+                            seen_names_exact.add(rname_str)
+                            seen_names_lower[rname_low] = rname_str
+                            bfs_queue.append((dep_resolved, rname_str))
+            # Audit local `path` dependency graph in reverse-BFS order matching Lake v4.37 `Resolve.lean`
+            while bfs_queue:
+                cur_dep_dir, cur_dep_name = bfs_queue.popleft()
+                errs.extend(
+                    _audit_local_dep_package(
+                        cur_dep_dir,
+                        cur_dep_name,
+                        visited_dirs,
+                        project_dir,
+                        verify_packages_git=verify_packages_git,
+                        seen_names_exact=seen_names_exact,
+                        seen_names_lower=seen_names_lower,
+                        bfs_queue=bfs_queue,
+                    )
+                )
     return errs
 
 
 _GIT_MANIFEST_URL_RE = re.compile(
     r"^https://github\.com/(?:leanprover-community|leanprover)/[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\.git)?$"
+)
+_MATHLIB_GIT_URL_RE = re.compile(
+    r"^https://github\.com/leanprover-community/mathlib4(?:\.git)?$"
 )
 _GIT_REV_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
@@ -1575,7 +1914,7 @@ def _validate_lake_manifest_json(project_dir: Path) -> list[str]:
         return ["MISSING_OR_UNSAFE_LAKE_MANIFEST: `lake-manifest.json` must be a regular non-symlink file."]
     try:
         raw = json.loads(mp.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return [f"MALFORMED_LAKE_MANIFEST: {exc}"]
     if not isinstance(raw, dict):
         return ["MALFORMED_LAKE_MANIFEST: root must be a JSON object."]
@@ -1594,13 +1933,19 @@ def _validate_lake_manifest_json(project_dir: Path) -> list[str]:
     lf = project_dir / "lakefile.toml"
     has_mathlib = False
     has_any_require = False
+    direct_require_names: list[str] = []
     if lf.is_file() and not is_reparse_or_escape(lf, project_dir):
         try:
             lf_raw = tomllib.loads(lf.read_text(encoding="utf-8"))
             reqs = lf_raw.get("require") if isinstance(lf_raw, dict) else None
             if isinstance(reqs, list) and reqs:
                 has_any_require = True
-                has_mathlib = any(isinstance(r, dict) and r.get("name") == "mathlib" for r in reqs)
+                for r in reqs:
+                    if isinstance(r, dict) and _is_safe_lake_token(r.get("name")):
+                        rname = str(r["name"])
+                        direct_require_names.append(rname)
+                        if rname == "mathlib":
+                            has_mathlib = True
         except (OSError, tomllib.TOMLDecodeError):
             errs.append("MALFORMED_LAKEFILE_TOML: cannot cross-check `lake-manifest.json`.")
             return errs
@@ -1615,6 +1960,13 @@ def _validate_lake_manifest_json(project_dir: Path) -> list[str]:
 
     proj_resolved = project_dir.resolve()
     audited_local_by_name = _collect_local_require_dep_map(project_dir)
+    direct_has_mathlib = has_mathlib
+    if not has_mathlib and any(
+        _lakefile_declares_official_mathlib(dep_dir) for dep_dir in audited_local_by_name.values()
+    ):
+        has_mathlib = True
+    seen_names: set[str] = set()
+    seen_names_lower: set[str] = set()
 
     for idx, entry in enumerate(pkgs):
         if not isinstance(entry, dict):
@@ -1626,6 +1978,12 @@ def _validate_lake_manifest_json(project_dir: Path) -> list[str]:
             errs.append(f"INVALID_MANIFEST_PACKAGE_NAME: entry #{idx} has unsafe name {pname!r}.")
             continue
         pname_str = str(pname)
+        pname_low = pname_str.lower()
+        if pname_low in seen_names_lower:
+            errs.append(f"DUPLICATE_MANIFEST_PACKAGE: package `{pname_str}` declared multiple times (case-insensitive).")
+            continue
+        seen_names.add(pname_str)
+        seen_names_lower.add(pname_low)
         cfg_file = entry.get("configFile")
         if not isinstance(cfg_file, str) or "/" in cfg_file or "\\" in cfg_file or ":" in cfg_file:
             errs.append(f"UNSAFE_MANIFEST_CONFIG_FILE: package `{pname_str}` has unsafe configFile {cfg_file!r}.")
@@ -1644,6 +2002,11 @@ def _validate_lake_manifest_json(project_dir: Path) -> list[str]:
         if ptype == "path":
             if pname_str.lower() == "mathlib":
                 errs.append("DISALLOWED_MANIFEST_MATHLIB_PATH: `mathlib` cannot be redirected to a local path.")
+                continue
+            if entry.get("copy") not in {None, False}:
+                errs.append(
+                    f"DISALLOWED_MANIFEST_PATH_COPY: local path package `{pname_str}` may not set `copy = {entry.get('copy')!r}`."
+                )
                 continue
             if cfg_file != "lakefile.toml":
                 errs.append(
@@ -1680,14 +2043,19 @@ def _validate_lake_manifest_json(project_dir: Path) -> list[str]:
                     f"DISALLOWED_MANIFEST_GIT_PACKAGE: git package `{pname_str}` is forbidden when `mathlib` is not required."
                 )
                 continue
-            if pname_str in audited_local_by_name:
+            if pname_low == "mathlib" and pname_str != "mathlib":
+                errs.append(
+                    f"DISALLOWED_MANIFEST_MATHLIB_CASE: git package `{pname_str}` collides case-insensitively with `mathlib`."
+                )
+                continue
+            if pname_low in {k.lower() for k in audited_local_by_name}:
                 errs.append(
                     f"HIJACKED_LOCAL_REQUIRE_AS_GIT: local path require `{pname_str}` cannot be replaced by a git package."
                 )
                 continue
-            if pname_str != "mathlib" and entry.get("inherited") is not True:
+            if (pname_str != "mathlib" or not direct_has_mathlib) and entry.get("inherited") is not True:
                 errs.append(
-                    f"DISALLOWED_DIRECT_GIT_PACKAGE: non-mathlib git package `{pname_str}` must be inherited from mathlib."
+                    f"DISALLOWED_DIRECT_GIT_PACKAGE: git package `{pname_str}` must be inherited."
                 )
                 continue
             if cfg_file not in {"lakefile.toml", "lakefile.lean"}:
@@ -1696,11 +2064,8 @@ def _validate_lake_manifest_json(project_dir: Path) -> list[str]:
                 )
                 continue
             url = entry.get("url")
-            if (
-                not isinstance(url, str)
-                or ".." in url
-                or not _GIT_MANIFEST_URL_RE.fullmatch(url)
-            ):
+            url_re = _MATHLIB_GIT_URL_RE if pname_str == "mathlib" else _GIT_MANIFEST_URL_RE
+            if not isinstance(url, str) or ".." in url or not url_re.fullmatch(url):
                 errs.append(
                     f"UNTRUSTED_MANIFEST_GIT_URL: git package `{pname_str}` has disallowed url {url!r}."
                 )
@@ -1712,10 +2077,896 @@ def _validate_lake_manifest_json(project_dir: Path) -> list[str]:
                 )
         else:
             errs.append(f"DISALLOWED_MANIFEST_PACKAGE_TYPE: package `{pname_str}` has unsupported type {ptype!r}.")
+
+    for req_name in direct_require_names:
+        if req_name not in seen_names:
+            errs.append(
+                f"MISSING_MANIFEST_REQUIRE: `lakefile.toml` requires `{req_name}` but `lake-manifest.json` omits it."
+            )
     return errs
 
 
-def _validate_workspace_lake_config(project_dir: Path, require_files: bool = False) -> list[str]:
+_ALLOWED_GIT_CONFIG_KEYS: dict[str, frozenset[str]] = {
+    "core": frozenset(
+        {
+            "repositoryformatversion",
+            "filemode",
+            "bare",
+            "logallrefupdates",
+            "symlinks",
+            "ignorecase",
+            "autocrlf",
+            "precomposeunicode",
+            "eol",
+            "safecrlf",
+        }
+    ),
+    "remote": frozenset({"url", "fetch", "promisor", "partialclonefilter", "tagopt"}),
+    "branch": frozenset({"remote", "merge"}),
+    "extensions": frozenset({"partialclone", "objectformat"}),
+    "user": frozenset({"name", "email"}),
+}
+_WIN_REPARSE_LINK_TAGS_VERIFIER: frozenset[int] = frozenset(
+    {
+        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+        getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+    }
+)
+
+
+_FORBIDDEN_GIT_META_PATHS: tuple[tuple[str, ...], ...] = (
+    ("commondir",),
+    ("gitdir",),
+    ("config.worktree",),
+    ("info", "attributes"),
+    ("info", "grafts"),
+    ("refs", "replace"),
+    ("objects", "info", "alternates"),
+)
+_NON_LF_LINEBREAK_CHARS: frozenset[str] = frozenset(
+    {"\x00", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"}
+)
+_STRIP_GIT_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_EXEC_PATH",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "GIT_PROXY_COMMAND",
+        "GIT_PAGER",
+    }
+)
+_GIT_VERIFY_ROOT_CONFIG_FILES: tuple[str, ...] = (
+    "lakefile.lean",
+    "lakefile.toml",
+    "lake-manifest.json",
+    "lean-toolchain",
+)
+
+
+def _parse_git_tree_entries(tree_bytes: bytes) -> dict[str, tuple[str, str]] | None:
+    """Parse raw binary Git tree object into `{entry_name: (mode_str, 40-hex-oid)}`, or `None` if malformed."""
+    entries: dict[str, tuple[str, str]] = {}
+    i = 0
+    n = len(tree_bytes)
+    while i < n:
+        sp = tree_bytes.find(b" ", i)
+        if sp == -1 or sp == i:
+            return None
+        nul = tree_bytes.find(b"\x00", sp + 1)
+        if nul == -1 or nul == sp + 1 or nul + 21 > n:
+            return None
+        try:
+            mode = tree_bytes[i:sp].decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        if not mode.isdigit():
+            return None
+        name = tree_bytes[sp + 1 : nul].decode("utf-8", errors="surrogateescape")
+        if not name or "/" in name or "\\" in name or name in {".", ".."} or name in entries:
+            return None
+        oid = tree_bytes[nul + 1 : nul + 21].hex()
+        entries[name] = (mode, oid)
+        i = nul + 21
+    return entries
+
+
+def _collect_verified_git_tree_blobs(
+    git_safe_args: list[str],
+    git_env: dict[str, str],
+    pkg_name: str,
+    root_tree_sha: str,
+    pkg_dir: Path | None = None,
+    timeout: int = 60,
+) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]], list[str]]:
+    """Recursively fetch and SHA-1-verify every Git tree object reachable from `root_tree_sha`
+    via a single `git cat-file --batch` pipe.
+
+    Returns `(root_entries, expected_blobs, errors)` where `expected_blobs` maps every tracked
+    relative POSIX path to its cryptographically authenticated `(mode, 40-hex blob OID)` tuple.
+    """
+    popen_kwargs: dict = {
+        "cwd": Path(tempfile.gettempdir()),
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": git_env,
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen([*git_safe_args, "cat-file", "--batch"], **popen_kwargs)
+    except OSError as exc:
+        return {}, {}, [f"PACKAGE_OBJECT_ERROR: failed to launch `git cat-file --batch` on `{pkg_name}`: {exc}"]
+
+    root_entries: dict[str, tuple[str, str]] = {}
+    expected_blobs: dict[str, tuple[str, str]] = {}
+    errs: list[str] = []
+    queue: list[tuple[str, str]] = [("", root_tree_sha.lower())]
+    visited_trees = 0
+    max_trees = 50000
+    deadline = time.monotonic() + timeout
+
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        while queue and not errs:
+            if time.monotonic() > deadline:
+                errs.append(f"PACKAGE_OBJECT_TIMEOUT: `git cat-file --batch` timed out on `.lake/packages/{pkg_name}`.")
+                break
+            batch = queue[:64]
+            del queue[:64]
+            visited_trees += len(batch)
+            if visited_trees > max_trees:
+                errs.append(f"PACKAGE_TREE_LIMIT_EXCEEDED: `.lake/packages/{pkg_name}` exceeds {max_trees} tree objects.")
+                break
+            payload = "".join(f"{oid}\n" for _, oid in batch).encode("ascii")
+            try:
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+            except OSError as exc:
+                errs.append(f"PACKAGE_OBJECT_ERROR: `git cat-file --batch` write failed on `{pkg_name}`: {exc}")
+                break
+
+            for prefix, exp_oid in batch:
+                hdr_b = proc.stdout.readline()
+                if not hdr_b:
+                    errs.append(
+                        f"PACKAGE_OBJECT_ERROR: unexpected EOF reading tree `{exp_oid}` in `.lake/packages/{pkg_name}`."
+                    )
+                    break
+                hdr_parts = hdr_b.decode("ascii", errors="replace").strip().split()
+                if len(hdr_parts) != 3 or hdr_parts[1] != "tree" or hdr_parts[0].lower() != exp_oid:
+                    errs.append(
+                        f"PACKAGE_OBJECT_ERROR: invalid tree object `{exp_oid}` in `.lake/packages/{pkg_name}` (`{hdr_b.decode('ascii', errors='replace').strip()[:80]}`)."
+                    )
+                    break
+                try:
+                    obj_size = int(hdr_parts[2])
+                except ValueError:
+                    errs.append(f"PACKAGE_OBJECT_ERROR: invalid tree size for `{exp_oid}` in `{pkg_name}`.")
+                    break
+                if obj_size < 0 or obj_size > 64 * 1024 * 1024:
+                    errs.append(f"PACKAGE_OBJECT_ERROR: out-of-range tree size {obj_size} in `{pkg_name}`.")
+                    break
+                raw_tree = proc.stdout.read(obj_size)
+                trailing_nl = proc.stdout.read(1)
+                if len(raw_tree) != obj_size or trailing_nl != b"\n":
+                    errs.append(f"PACKAGE_OBJECT_ERROR: truncated tree `{exp_oid}` in `.lake/packages/{pkg_name}`.")
+                    break
+                actual_tree_sha = hashlib.sha1(
+                    f"tree {obj_size}\x00".encode("ascii") + raw_tree
+                ).hexdigest()
+                if actual_tree_sha != exp_oid:
+                    errs.append(
+                        f"PACKAGE_TREE_SHA_MISMATCH: `.lake/packages/{pkg_name}` tree `{prefix or '/'}` hashes to {actual_tree_sha} != {exp_oid}."
+                    )
+                    break
+                entries = _parse_git_tree_entries(raw_tree)
+                if entries is None:
+                    errs.append(
+                        f"PACKAGE_TREE_MALFORMED: `.lake/packages/{pkg_name}` tree `{prefix or '/'}` is malformed."
+                    )
+                    break
+                if prefix == "":
+                    root_entries = entries
+                for ename, (emode, child_oid) in entries.items():
+                    rel_posix = f"{prefix}{ename}"
+                    if emode == "40000":
+                        queue.append((f"{rel_posix}/", child_oid))
+                    elif emode in {"100644", "100755"}:
+                        expected_blobs[rel_posix] = (emode, child_oid)
+                    elif emode == "120000":
+                        # Upstream packages (e.g. `batteries/docs/README.md`) can legitimately pin a
+                        # relative documentation symlink in their authenticated commit tree; allow it
+                        # ONLY for non-code/non-config paths whose on-disk target stays inside `pkg_dir`.
+                        rel_l = rel_posix.lower()
+                        if (
+                            rel_l.endswith((".lean", ".olean", ".ilean", ".c", ".o", ".so", ".dll", ".dylib"))
+                            or ename.lower() in {f.lower() for f in _GIT_VERIFY_ROOT_CONFIG_FILES}
+                        ):
+                            errs.append(
+                                f"UNSAFE_PACKAGE_GIT_TREE_SYMLINK: `.lake/packages/{pkg_name}/{rel_posix}` code/config symlink rejected."
+                            )
+                            break
+                        if pkg_dir is not None:
+                            disk_link = pkg_dir / Path(*rel_posix.split("/"))
+                            if disk_link.is_symlink():
+                                try:
+                                    resolved_link = disk_link.resolve()
+                                    if (
+                                        not resolved_link.is_relative_to(pkg_dir.resolve())
+                                        or resolved_link.is_dir()
+                                    ):
+                                        errs.append(
+                                            f"FORBIDDEN_SYMLINK: tracked symlink `.lake/packages/{pkg_name}/{rel_posix}` escapes package or points to directory."
+                                        )
+                                        break
+                                except OSError:
+                                    errs.append(
+                                        f"FORBIDDEN_SYMLINK: tracked symlink `.lake/packages/{pkg_name}/{rel_posix}` unresolvable."
+                                    )
+                                    break
+                        expected_blobs[rel_posix] = (emode, child_oid)
+                    else:
+                        errs.append(
+                            f"UNSAFE_PACKAGE_GIT_TREE_MODE: `.lake/packages/{pkg_name}/{rel_posix}` has disallowed git mode `{emode}`."
+                        )
+                        break
+                if errs:
+                    break
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        if not errs:
+            try:
+                rc = proc.wait(timeout=15)
+                if rc != 0:
+                    err_txt = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", errors="replace").strip()
+                    errs.append(
+                        f"PACKAGE_OBJECT_ERROR: `git cat-file --batch` exited rc={rc} on `{pkg_name}`: {err_txt[:120]}"
+                    )
+            except subprocess.TimeoutExpired:
+                errs.append(f"PACKAGE_OBJECT_TIMEOUT: `git cat-file --batch` failed to exit on `{pkg_name}`.")
+    finally:
+        if proc.poll() is None:
+            if os.name == "nt":
+                proc.kill()
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    return root_entries, expected_blobs, errs
+
+
+def _is_case_sensitive_git_pkg(pkg_dir: Path) -> bool:
+    """True when `pkg_dir` (containing a real `.git` dir) resides on a case-sensitive filesystem.
+
+    Uses `os.path.samefile` so a decoy `.GIT` directory on Linux cannot spoof case-insensitivity.
+    """
+    git_lo = pkg_dir / ".git"
+    git_hi = pkg_dir / ".GIT"
+    if not git_lo.is_dir():
+        return os.name != "nt"
+    if not git_hi.exists():
+        return True
+    try:
+        return not os.path.samefile(git_lo, git_hi)
+    except OSError:
+        return True
+
+
+def _audit_package_git_metadata(pkg_dir: Path, pkg_name: str, expected_url: str) -> list[str]:
+    """Fail-closed positive allowlist audit of `<pkg>/.git/{config,hooks,info,refs}` BEFORE invoking `git`."""
+    errs: list[str] = []
+    git_dir = pkg_dir / ".git"
+
+    # 1. Reject dangerous Git redirection/filter/replace/alternate files (file, dir, OR symlink)
+    for rel_parts in _FORBIDDEN_GIT_META_PATHS:
+        target = git_dir.joinpath(*rel_parts)
+        if target.exists() or is_symlink_or_junction(target):
+            errs.append(
+                f"UNSAFE_PACKAGE_GIT_FILE: forbidden `.lake/packages/{pkg_name}/.git/{'/'.join(rel_parts)}` rejected."
+            )
+
+    # 2. Reject symlinks/junctions on core `.git` entries, packed-refs, objects/{info,pack}, and refs/**
+    for core_entry in ("HEAD", "index", "refs", "objects", "info", "packed-refs"):
+        ce_p = git_dir / core_entry
+        if (ce_p.exists() or is_symlink_or_junction(ce_p)) and is_reparse_or_escape(ce_p, git_dir):
+            errs.append(
+                f"FORBIDDEN_SYMLINK: `.lake/packages/{pkg_name}/.git/{core_entry}` must not be a symlink/junction."
+            )
+    objs_dir = git_dir / "objects"
+    if objs_dir.is_dir() and not is_reparse_or_escape(objs_dir, git_dir):
+        for sub_o in ("info", "pack"):
+            sp = objs_dir / sub_o
+            if (sp.exists() or is_symlink_or_junction(sp)) and is_reparse_or_escape(sp, objs_dir):
+                errs.append(
+                    f"FORBIDDEN_SYMLINK: `.lake/packages/{pkg_name}/.git/objects/{sub_o}` must not be a symlink/junction."
+                )
+    refs_dir = git_dir / "refs"
+    if refs_dir.is_dir() and not is_reparse_or_escape(refs_dir, git_dir):
+        errs.extend(_scan_dir_for_reparse_points(refs_dir, f".lake/packages/{pkg_name}/.git/refs"))
+
+    # Scan `.git/packed-refs` for `refs/replace/` substitutions
+    packed_refs = git_dir / "packed-refs"
+    if packed_refs.is_file() and not is_reparse_or_escape(packed_refs, git_dir):
+        try:
+            for raw_pr in packed_refs.read_text(encoding="utf-8").splitlines():
+                if "refs/replace/" in raw_pr:
+                    errs.append(
+                        f"UNSAFE_PACKAGE_GIT_REPLACE: `.lake/packages/{pkg_name}/.git/packed-refs` contains `refs/replace/`."
+                    )
+                    break
+        except (OSError, UnicodeDecodeError) as exc:
+            errs.append(f"UNSAFE_PACKAGE_GIT_FILE: unreadable packed-refs: {exc}")
+    if errs:
+        return errs
+
+    cfg_path = git_dir / "config"
+    if is_reparse_or_escape(cfg_path, git_dir) or not cfg_path.is_file():
+        return [f"UNSAFE_PACKAGE_GIT_CONFIG: `.lake/packages/{pkg_name}/.git/config` missing or symlink."]
+    try:
+        raw_cfg = cfg_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return [f"UNSAFE_PACKAGE_GIT_CONFIG: cannot read `.lake/packages/{pkg_name}/.git/config`: {exc}"]
+
+    # Reject NUL bytes, non-LF Unicode/ASCII linebreaks, and bare CR (prevents Python/Git parser desync)
+    if any(ch in raw_cfg for ch in _NON_LF_LINEBREAK_CHARS) or re.search(r"\r(?!\n)", raw_cfg):
+        return [
+            f"UNSAFE_PACKAGE_GIT_CONFIG: control/non-LF linebreak characters rejected in `.lake/packages/{pkg_name}/.git/config`."
+        ]
+
+    cur_sec_type = ""
+    cur_sec_sub = ""
+    seen_origin_url = False
+    sec_re = re.compile(r'^\[\s*([A-Za-z0-9_-]+)(?:\s+"([^"]*)")?\s*\]$')
+    for lineno, raw_ln in enumerate(raw_cfg.split("\n"), start=1):
+        if raw_ln.endswith("\r"):
+            raw_ln = raw_ln[:-1]
+        if raw_ln.rstrip().endswith("\\"):
+            errs.append(
+                f"UNSAFE_PACKAGE_GIT_CONFIG: line continuation rejected at `.lake/packages/{pkg_name}/.git/config:{lineno}`."
+            )
+            continue
+        ln = raw_ln.strip()
+        if not ln or ln.startswith(("#", ";")):
+            continue
+        if ln.startswith("["):
+            sm = sec_re.match(ln)
+            if not sm:
+                errs.append(
+                    f"UNSAFE_PACKAGE_GIT_CONFIG: malformed section header at `.lake/packages/{pkg_name}/.git/config:{lineno}`."
+                )
+                continue
+            cur_sec_type = sm.group(1).lower()
+            cur_sec_sub = sm.group(2) or ""
+            if cur_sec_type not in _ALLOWED_GIT_CONFIG_KEYS or (
+                cur_sec_type == "remote" and cur_sec_sub != "origin"
+            ):
+                errs.append(
+                    f"DISALLOWED_PACKAGE_GIT_SECTION: `{ln}` rejected in `.lake/packages/{pkg_name}/.git/config`."
+                )
+            continue
+        if "=" not in ln or any(ch in ln for ch in ('"', "#", ";")):
+            errs.append(
+                f"UNSAFE_PACKAGE_GIT_CONFIG: disallowed syntax `{ln[:60]}` in `.lake/packages/{pkg_name}/.git/config:{lineno}`."
+            )
+            continue
+        key, val = (p.strip() for p in ln.split("=", 1))
+        key_l = key.lower()
+        allowed = _ALLOWED_GIT_CONFIG_KEYS.get(cur_sec_type, frozenset())
+        if key_l not in allowed:
+            errs.append(
+                f"DISALLOWED_PACKAGE_GIT_KEY: `{cur_sec_type}.{key}` rejected in `.lake/packages/{pkg_name}/.git/config`."
+            )
+            continue
+        if cur_sec_type == "core" and key_l in {"bare", "symlinks"} and val.lower() not in {"false", "0"}:
+            errs.append(
+                f"UNSAFE_PACKAGE_GIT_CORE: `core.{key_l} = {val}` must be `false` in `.lake/packages/{pkg_name}/.git/config`."
+            )
+        if (
+            cur_sec_type == "core"
+            and key_l == "ignorecase"
+            and _is_case_sensitive_git_pkg(pkg_dir)
+            and val.lower() not in {"false", "0"}
+        ):
+            errs.append(
+                f"UNSAFE_PACKAGE_GIT_CORE: `core.ignorecase = {val}` must be `false` on case-sensitive filesystems in `.lake/packages/{pkg_name}/.git/config`."
+            )
+        if cur_sec_type == "remote" and key_l == "url":
+            if seen_origin_url:
+                errs.append(
+                    f"DUPLICATE_PACKAGE_REMOTE_URL: duplicate `remote.origin.url` in `.lake/packages/{pkg_name}/.git/config`."
+                )
+            seen_origin_url = True
+            url_re = _MATHLIB_GIT_URL_RE if pkg_name.lower() == "mathlib" else _GIT_MANIFEST_URL_RE
+            if ".." in val or not url_re.fullmatch(val):
+                errs.append(
+                    f"UNTRUSTED_PACKAGE_REMOTE_URL: `.lake/packages/{pkg_name}` remote URL `{val}` is outside trusted allowlist."
+                )
+            elif expected_url:
+                norm_got = val.removesuffix(".git")
+                norm_exp = expected_url.removesuffix(".git")
+                if norm_got != norm_exp:
+                    errs.append(
+                        f"PACKAGE_REMOTE_URL_MISMATCH: `.lake/packages/{pkg_name}` remote URL `{val}` != `{expected_url}`."
+                    )
+
+    if not seen_origin_url:
+        errs.append(
+            f"PACKAGE_REMOTE_URL_MISSING: `.lake/packages/{pkg_name}/.git/config` missing required `remote.origin.url`."
+        )
+
+    # 3. Reject any non-sample files or symlinks inside `.git/hooks/`
+    hooks_dir = git_dir / "hooks"
+    if hooks_dir.exists() or is_symlink_or_junction(hooks_dir):
+        if is_reparse_or_escape(hooks_dir, git_dir) or not hooks_dir.is_dir():
+            errs.append(f"FORBIDDEN_SYMLINK: `.lake/packages/{pkg_name}/.git/hooks` must be a regular dir.")
+        else:
+            try:
+                for hp in sorted(hooks_dir.iterdir(), key=lambda p: p.name):
+                    if is_reparse_or_escape(hp, hooks_dir):
+                        errs.append(
+                            f"FORBIDDEN_SYMLINK: `.lake/packages/{pkg_name}/.git/hooks/{hp.name}`."
+                        )
+                    elif not hp.name.endswith(".sample"):
+                        errs.append(
+                            f"UNSAFE_PACKAGE_GIT_HOOK: active hook `.lake/packages/{pkg_name}/.git/hooks/{hp.name}` rejected."
+                        )
+            except OSError as exc:
+                errs.append(f"UNSAFE_PACKAGE_GIT_HOOK: read error: {exc}")
+
+    # 4. Audit `.git/info/`: reject symlinks on every child and reject ANY active rule in `exclude`
+    info_dir = git_dir / "info"
+    if info_dir.is_dir():
+        try:
+            for ip in sorted(info_dir.iterdir(), key=lambda p: p.name):
+                if is_reparse_or_escape(ip, info_dir):
+                    errs.append(f"FORBIDDEN_SYMLINK: `.lake/packages/{pkg_name}/.git/info/{ip.name}`.")
+        except OSError as exc:
+            errs.append(f"UNSAFE_PACKAGE_GIT_INFO: read error: {exc}")
+        excl = info_dir / "exclude"
+        if excl.is_file() and not is_reparse_or_escape(excl, info_dir):
+            try:
+                for raw_ln in excl.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not raw_ln.strip() or raw_ln.startswith("#"):
+                        continue
+                    errs.append(
+                        f"UNSAFE_PACKAGE_GIT_EXCLUDE: active exclude rule `{raw_ln.strip()}` rejected in `.lake/packages/{pkg_name}/.git/info/exclude`."
+                    )
+            except OSError as exc:
+                errs.append(f"UNSAFE_PACKAGE_GIT_EXCLUDE: read error: {exc}")
+    return errs
+
+
+def _fast_scan_pkg_lake_dir(pkg_lake: Path, label_prefix: str) -> list[str]:
+    """Fast `os.scandir()` scan of `<pkg>/.lake/` rejecting symlinks/NTFS junctions, `.lean` files,
+    `config`/`cache` subdirectories, precompiled `lakefile.olean*` caches, and shadow `Specs`/`Proofs`
+    artifacts inside `<pkg>/.lake/build/lib/lean/`."""
+    errs: list[str] = []
+    root_str = str(pkg_lake)
+    stack: list[str] = [root_str]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    rel = os.path.relpath(entry.path, root_str)
+                    rel_parts_l = [p.lower() for p in Path(rel).parts]
+                    name_l = entry.name.lower()
+                    try:
+                        if entry.is_symlink():
+                            errs.append(f"FORBIDDEN_SYMLINK: `{label_prefix}/{rel}` must not be a symlink.")
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if os.name == "nt" and getattr(st, "st_reparse_tag", 0) in _WIN_REPARSE_LINK_TAGS_VERIFIER:
+                            errs.append(f"FORBIDDEN_SYMLINK: `{label_prefix}/{rel}` must not be a junction.")
+                            continue
+                    except OSError:
+                        errs.append(f"FORBIDDEN_SYMLINK: `{label_prefix}/{rel}` unreadable.")
+                        continue
+                    # Reject any shadow `Specs*` or `Proofs*` build artifacts under `<pkg>/.lake/build/lib/lean/`
+                    if len(rel_parts_l) == 4 and rel_parts_l[:3] == ["build", "lib", "lean"]:
+                        top_art = rel_parts_l[3]
+                        if (
+                            top_art in {"specs", "proofs"}
+                            or top_art.startswith("specs.")
+                            or top_art.startswith("proofs.")
+                        ):
+                            errs.append(
+                                f"UNEXPECTED_PACKAGE_SHADOW_ARTIFACT: shadow artifact `{label_prefix}/{rel}` rejected."
+                            )
+                            continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if cur == root_str and name_l in {"config", "cache"}:
+                            errs.append(
+                                f"UNEXPECTED_LAKE_PACKAGE_DIR: `{label_prefix}/{entry.name}` config/cache dir rejected."
+                            )
+                            continue
+                        stack.append(entry.path)
+                    elif name_l.endswith(".lean") or name_l.startswith("lakefile.olean") or name_l == "package-overrides.json":
+                        errs.append(
+                            f"UNEXPECTED_LAKE_LEAN_FILE: unexpected file `{label_prefix}/{rel}`."
+                        )
+        except OSError as exc:
+            errs.append(f"LAKE_PACKAGE_READ_ERROR: `{label_prefix}`: {exc}")
+    return errs
+
+
+def _verify_lake_packages_on_disk(
+    project_dir: Path,
+    verify_git_checkout: bool = True,
+    allow_unlisted_pending_update: bool = False,
+) -> list[str]:
+    """Verify on-disk `.lake/packages/` matches `lake-manifest.json` pinned git SHAs and is clean.
+
+    Audits `<pkg>/.git/{config,hooks,info,refs}` with a strict positive allowlist BEFORE invoking `git`,
+    verifies URL/SHA allowlists before running `git`, disables promisor/network/replace/commit-graph,
+    cryptographically verifies `HEAD` commit + EVERY reachable Git subtree + root Lake config blobs
+    by SHA-1, checks `ls-files -v` on the real index, verifies `ls-files --stage -z` on a fresh
+    zero-stat-cache temp index matches the authenticated Merkle tree, and runs `git status`.
+
+    Set `allow_unlisted_pending_update=True` ONLY before `lake update` when `lake-manifest.json` has
+    not yet been generated (still enforces symlink, `<pkg>/.lake`, and `.git/{config,hooks,info,refs}`
+    hygiene on all pre-existing package directories).
+    """
+    project_dir = project_dir.resolve()
+    pkgs_dir = project_dir / ".lake" / "packages"
+    if not pkgs_dir.exists() and not is_symlink_or_junction(pkgs_dir):
+        return []
+    if is_reparse_or_escape(pkgs_dir, project_dir / ".lake") or not pkgs_dir.is_dir():
+        return ["FORBIDDEN_SYMLINK: `.lake/packages` must be a regular directory."]
+
+    declared_git: dict[str, tuple[str, str]] = {}
+    mp = project_dir / "lake-manifest.json"
+    if mp.is_file() and not is_reparse_or_escape(mp, project_dir):
+        try:
+            raw = json.loads(mp.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("packages"), list):
+                for entry in raw["packages"]:
+                    if (
+                        isinstance(entry, dict)
+                        and entry.get("type") == "git"
+                        and _is_safe_lake_token(entry.get("name"))
+                        and isinstance(entry.get("rev"), str)
+                        and isinstance(entry.get("url"), str)
+                    ):
+                        pname_s = str(entry["name"])
+                        rev_s = entry["rev"].strip()
+                        url_s = entry["url"].strip()
+                        url_re = _MATHLIB_GIT_URL_RE if pname_s == "mathlib" else _GIT_MANIFEST_URL_RE
+                        if (
+                            ".." not in url_s
+                            and url_re.fullmatch(url_s)
+                            and _GIT_REV_SHA_RE.fullmatch(rev_s)
+                        ):
+                            declared_git[pname_s] = (rev_s, url_s)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return ["MALFORMED_LAKE_MANIFEST: cannot verify on-disk `.lake/packages/`."]
+
+    errs: list[str] = []
+    try:
+        entries = sorted(pkgs_dir.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        return [f"LAKE_PACKAGES_READ_ERROR: {exc}"]
+
+    if not entries:
+        return []
+
+    git_bin: Path | None = None
+    git_env: dict[str, str] | None = None
+    for entry in entries:
+        if is_reparse_or_escape(entry, pkgs_dir):
+            errs.append(f"FORBIDDEN_SYMLINK: `.lake/packages/{entry.name}` must not be a symlink/junction.")
+            continue
+        if not entry.is_dir():
+            errs.append(f"UNEXPECTED_LAKE_PACKAGE_FILE: unexpected file `.lake/packages/{entry.name}`.")
+            continue
+        if not allow_unlisted_pending_update and entry.name not in declared_git:
+            errs.append(
+                f"UNDECLARED_LAKE_PACKAGE: directory `.lake/packages/{entry.name}` is not a valid declared git package in `lake-manifest.json`."
+            )
+            continue
+
+        expected_rev, expected_url = declared_git.get(entry.name, ("", ""))
+        git_dir = entry / ".git"
+        if is_reparse_or_escape(git_dir, entry) or not git_dir.is_dir():
+            errs.append(
+                f"UNSAFE_PACKAGE_GIT_DIR: `.lake/packages/{entry.name}/.git` must be a real directory (not missing/symlink/gitdir pointer)."
+            )
+            continue
+
+        # Fast-mode check stops after structure + symlink check when invoked in inner probe loops
+        if not verify_git_checkout:
+            continue
+
+        # Reject top-level symlinks inside package & symlinks/`.lean`/config/cache/shadow artifacts inside `<pkg>/.lake`
+        try:
+            for child in sorted(entry.iterdir(), key=lambda p: p.name):
+                if is_reparse_or_escape(child, entry):
+                    errs.append(
+                        f"FORBIDDEN_SYMLINK: `.lake/packages/{entry.name}/{child.name}` must not be a symlink/junction."
+                    )
+        except OSError as exc:
+            errs.append(f"LAKE_PACKAGE_READ_ERROR: `{entry.name}`: {exc}")
+            continue
+        pkg_lake = entry / ".lake"
+        if pkg_lake.exists() and not is_reparse_or_escape(pkg_lake, entry):
+            errs.extend(_fast_scan_pkg_lake_dir(pkg_lake, f".lake/packages/{entry.name}/.lake"))
+
+        # Audit `.git/{config,hooks,info,refs}` with strict positive allowlist BEFORE invoking `git`
+        git_meta_errs = _audit_package_git_metadata(entry, entry.name, expected_url)
+        if git_meta_errs:
+            errs.extend(git_meta_errs)
+            continue
+
+        if git_bin is None:
+            git_bin = _resolve_binary_on_explicit_path("git", forbidden_root=project_dir)
+            git_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k.upper() not in _STRIP_GIT_ENV_KEYS
+                and not k.upper().startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+            }
+            git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+            git_env["GIT_CONFIG_GLOBAL"] = "NUL" if os.name == "nt" else "/dev/null"
+            git_env["GIT_NO_REPLACE_OBJECTS"] = "1"
+        if git_bin is None:
+            errs.append(
+                f"PACKAGE_GIT_UNAVAILABLE: `git` not found on explicit PATH to verify `.lake/packages/{entry.name}`."
+            )
+            continue
+
+        git_safe_args = [
+            str(git_bin),
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/nonexistent",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "core.attributesFile=/nonexistent",
+            "-c",
+            "core.excludesFile=/nonexistent",
+            "-c",
+            f"core.autocrlf={'input' if os.name == 'nt' else 'false'}",
+            *(("-c", "core.ignorecase=false") if _is_case_sensitive_git_pkg(entry) else ()),
+            "-c",
+            "core.commitGraph=false",
+            "-c",
+            "remote.origin.promisor=false",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.bare=false",
+            "-C",
+            str(entry.resolve()),
+        ]
+        rc_rev, out_rev, err_rev = _run_subprocess(
+            [*git_safe_args, "rev-parse", "HEAD"],
+            Path(tempfile.gettempdir()),
+            timeout=30,
+            env=git_env,
+        )
+        actual_rev = out_rev.strip().splitlines()[-1].strip() if out_rev.strip() else ""
+        if expected_rev:
+            if rc_rev != 0 or actual_rev.lower() != expected_rev.lower():
+                errs.append(
+                    f"PACKAGE_REV_MISMATCH: `.lake/packages/{entry.name}` HEAD ({actual_rev or err_rev.strip()[:80]}) "
+                    f"does not match pinned manifest rev {expected_rev}."
+                )
+                continue
+            target_rev = expected_rev.lower()
+        else:
+            # Pre-`lake update` mode (`allow_unlisted_pending_update=True`): `lake-manifest.json`
+            # is absent, so authenticate the package's own `HEAD` commit, Merkle tree, root Lake
+            # config blobs, index flags, and clean worktree before running unsandboxed `lake update`.
+            if rc_rev != 0 or not _GIT_REV_SHA_RE.fullmatch(actual_rev):
+                errs.append(
+                    f"PACKAGE_REV_INVALID: `.lake/packages/{entry.name}` HEAD ({actual_rev or err_rev.strip()[:80]}) is not a valid 40-hex commit SHA."
+                )
+                continue
+            target_rev = actual_rev.lower()
+
+        # Cryptographically verify commit OID, root tree OID, and root Lake config blob SHA-1s on disk
+        # (defeats forged packfile `.idx` -> `.pack` mappings & forged `.git/index` stat-caches)
+        rc_cm, commit_bytes, err_cm = _run_subprocess_bytes(
+            [*git_safe_args, "cat-file", "commit", target_rev],
+            Path(tempfile.gettempdir()),
+            timeout=30,
+            env=git_env,
+        )
+        if rc_cm != 0:
+            errs.append(
+                f"PACKAGE_OBJECT_ERROR: `git cat-file commit` failed on `.lake/packages/{entry.name}`: {err_cm.decode('utf-8', errors='replace').strip()[:120]}"
+            )
+            continue
+        commit_sha = hashlib.sha1(
+            f"commit {len(commit_bytes)}\x00".encode("ascii") + commit_bytes
+        ).hexdigest()
+        if commit_sha != target_rev:
+            errs.append(
+                f"PACKAGE_COMMIT_SHA_MISMATCH: `.lake/packages/{entry.name}` commit object hashes to {commit_sha} != {target_rev}."
+            )
+            continue
+        tree_m = re.match(r"^tree ([0-9a-f]{40})\n", commit_bytes.decode("utf-8", errors="replace"))
+        if not tree_m:
+            errs.append(f"PACKAGE_COMMIT_MALFORMED: `.lake/packages/{entry.name}` HEAD commit missing tree header.")
+            continue
+        root_tree_sha = tree_m.group(1)
+        root_entries, expected_blobs, tree_errs = _collect_verified_git_tree_blobs(
+            git_safe_args, git_env, entry.name, root_tree_sha, pkg_dir=entry
+        )
+        if tree_errs:
+            errs.extend(tree_errs)
+            continue
+        for cfg_name in _GIT_VERIFY_ROOT_CONFIG_FILES:
+            if cfg_name in root_entries:
+                _mode, exp_blob_sha = root_entries[cfg_name]
+                disk_cfg = entry / cfg_name
+                if is_reparse_or_escape(disk_cfg, entry) or not disk_cfg.is_file():
+                    errs.append(
+                        f"PACKAGE_CONFIG_BLOB_MISSING: `.lake/packages/{entry.name}/{cfg_name}` missing or symlink."
+                    )
+                    continue
+                try:
+                    disk_bytes = disk_cfg.read_bytes()
+                except OSError as exc:
+                    errs.append(f"PACKAGE_CONFIG_READ_ERROR: `.lake/packages/{entry.name}/{cfg_name}`: {exc}")
+                    continue
+                got_blob_sha = hashlib.sha1(
+                    f"blob {len(disk_bytes)}\x00".encode("ascii") + disk_bytes
+                ).hexdigest()
+                if got_blob_sha != exp_blob_sha and os.name == "nt" and b"\r\n" in disk_bytes:
+                    lf_bytes = disk_bytes.replace(b"\r\n", b"\n")
+                    got_blob_sha = hashlib.sha1(
+                        f"blob {len(lf_bytes)}\x00".encode("ascii") + lf_bytes
+                    ).hexdigest()
+                if got_blob_sha != exp_blob_sha:
+                    errs.append(
+                        f"PACKAGE_CONFIG_BLOB_MISMATCH: `.lake/packages/{entry.name}/{cfg_name}` SHA-1 {got_blob_sha} != tree blob {exp_blob_sha}."
+                    )
+
+        # Reject `--assume-unchanged` / `--skip-worktree` index flags on the real `.git/index`
+        rc_ls, out_ls, err_ls = _run_subprocess(
+            [*git_safe_args, "ls-files", "-v"],
+            Path(tempfile.gettempdir()),
+            timeout=30,
+            env=git_env,
+        )
+        if rc_ls != 0:
+            errs.append(
+                f"PACKAGE_INDEX_READ_ERROR: `git ls-files -v` failed on `.lake/packages/{entry.name}`: {err_ls.strip()[:120]}"
+            )
+            continue
+        bad_idx_line = next((ln for ln in out_ls.splitlines() if ln and not ln.startswith("H ")), "")
+        if bad_idx_line:
+            errs.append(
+                f"PACKAGE_INDEX_FLAG_TAMPERED: `.lake/packages/{entry.name}` contains non-normal index entry `{bad_idx_line[:100]}`."
+            )
+            continue
+
+        # Build a fresh temporary index (`read-tree HEAD`) with zeroed stat-cache entries,
+        # verify its exact `(path -> blob OID)` stage table matches our cryptographically
+        # authenticated Merkle tree, and run `git status` so every tracked file on disk is hashed!
+        with tempfile.TemporaryDirectory(prefix="p2l_gitidx_") as tmp_idx_dir:
+            tmp_idx_env = dict(git_env)
+            tmp_idx_env["GIT_INDEX_FILE"] = str(Path(tmp_idx_dir) / "index")
+            rc_rt, _out_rt, err_rt = _run_subprocess(
+                [*git_safe_args, "read-tree", target_rev],
+                Path(tempfile.gettempdir()),
+                timeout=30,
+                env=tmp_idx_env,
+            )
+            if rc_rt != 0:
+                errs.append(
+                    f"PACKAGE_INDEX_BUILD_ERROR: `git read-tree` failed on `.lake/packages/{entry.name}`: {err_rt.strip()[:120]}"
+                )
+                continue
+            rc_stg, out_stg_b, err_stg_b = _run_subprocess_bytes(
+                [*git_safe_args, "ls-files", "--stage", "-z"],
+                Path(tempfile.gettempdir()),
+                timeout=30,
+                env=tmp_idx_env,
+            )
+            if rc_stg != 0:
+                errs.append(
+                    f"PACKAGE_INDEX_STAGE_ERROR: `git ls-files --stage` failed on `.lake/packages/{entry.name}`: {err_stg_b.decode('utf-8', errors='replace').strip()[:120]}"
+                )
+                continue
+            index_blobs: dict[str, tuple[str, str]] = {}
+            stage_bad = False
+            for rec in out_stg_b.split(b"\x00"):
+                if not rec:
+                    continue
+                tab = rec.find(b"\t")
+                if tab == -1:
+                    stage_bad = True
+                    break
+                meta_parts = rec[:tab].decode("ascii", errors="replace").split()
+                if len(meta_parts) != 3 or meta_parts[2] != "0" or meta_parts[0] not in {"100644", "100755", "120000"}:
+                    stage_bad = True
+                    break
+                path_s = rec[tab + 1 :].decode("utf-8", errors="surrogateescape")
+                if path_s in index_blobs:
+                    stage_bad = True
+                    break
+                index_blobs[path_s] = (meta_parts[0], meta_parts[1].lower())
+            if stage_bad or index_blobs != expected_blobs:
+                errs.append(
+                    f"PACKAGE_INDEX_TREE_MISMATCH: `.lake/packages/{entry.name}` read-tree index does not match cryptographically verified Merkle tree for `{target_rev}`."
+                )
+                continue
+            rc_st, out_st, err_st = _run_subprocess(
+                [*git_safe_args, "status", "--porcelain", "--untracked-files=all", "--ignored=matching"],
+                Path(tempfile.gettempdir()),
+                timeout=60,
+                env=tmp_idx_env,
+            )
+        if rc_st != 0:
+            errs.append(
+                f"PACKAGE_WORKTREE_DIRTY: `git status` failed on `.lake/packages/{entry.name}`: {err_st.strip()[:120]}"
+            )
+            continue
+        for raw_st_ln in out_st.splitlines():
+            if not raw_st_ln:
+                continue
+            if raw_st_ln.startswith("!! "):
+                ign_rel = raw_st_ln[3:].strip().strip('"')
+                if ign_rel == ".lake/":
+                    continue
+                ign_path = entry / ign_rel
+                if (
+                    ign_rel.endswith(".hash")
+                    and not ign_rel.endswith("/")
+                    and not is_symlink_or_junction(ign_path)
+                    and ign_path.is_file()
+                ):
+                    continue
+                errs.append(
+                    f"UNEXPECTED_PACKAGE_IGNORED_FILE: `.lake/packages/{entry.name}` contains ignored path `{ign_rel}`."
+                )
+                break
+            else:
+                errs.append(
+                    f"PACKAGE_WORKTREE_DIRTY: `.lake/packages/{entry.name}` has modified/untracked files ({raw_st_ln[:120]})."
+                )
+                break
+    return errs
+
+
+def _validate_workspace_lake_config(
+    project_dir: Path,
+    require_files: bool = False,
+    verify_packages_git: bool = False,
+) -> list[str]:
     """Single authoritative pre-Lake security gate used before every `lake` invocation."""
     errs: list[str] = []
     if (project_dir / "lakefile.lean").exists() or is_symlink_or_junction(project_dir / "lakefile.lean"):
@@ -1726,10 +2977,14 @@ def _validate_workspace_lake_config(project_dir: Path, require_files: bool = Fal
     errs.extend(_check_lake_dir_safe(project_dir))
     lf = project_dir / "lakefile.toml"
     if require_files or lf.exists() or is_symlink_or_junction(lf):
-        errs.extend(_validate_lakefile_toml(project_dir))
+        errs.extend(_validate_lakefile_toml(project_dir, verify_packages_git=verify_packages_git))
     mf = project_dir / "lake-manifest.json"
+    mf_errs: list[str] = []
     if require_files or mf.exists() or is_symlink_or_junction(mf):
-        errs.extend(_validate_lake_manifest_json(project_dir))
+        mf_errs = _validate_lake_manifest_json(project_dir)
+        errs.extend(mf_errs)
+    if not mf_errs:
+        errs.extend(_verify_lake_packages_on_disk(project_dir, verify_git_checkout=verify_packages_git))
     return errs
 
 
@@ -1824,7 +3079,7 @@ def _snapshot_workspace_proof_digests(project_dir: Path) -> tuple[dict[str, str]
             if is_symlink_or_junction(fp):
                 links.append(rel)
                 continue
-            if fname.endswith(".lean") and fp.is_file():
+            if fname.lower().endswith(".lean") and fp.is_file():
                 try:
                     digests[rel] = _sha256_file(fp)
                 except OSError:
@@ -1870,15 +3125,25 @@ def _snapshot_specs_build_artifacts(project_dir: Path) -> dict[str, str]:
     """Snapshot SHA-256 digests of compiled `Specs` build outputs under `.lake/build/lib/lean/`."""
     lib_dir = project_dir / ".lake" / "build" / "lib" / "lean"
     digests: dict[str, str] = {}
+    if _has_reparse_prefix(project_dir, (".lake", "build", "lib", "lean")):
+        return {"<lib_dir>": "<symlink>"}
     if not lib_dir.is_dir():
         return digests
     for dirpath_str, dirnames, filenames in os.walk(lib_dir, followlinks=False):
         dirpath = Path(dirpath_str)
-        dirnames.sort()
+        kept: list[str] = []
+        for d in sorted(dirnames):
+            dp = dirpath / d
+            if is_reparse_or_escape(dp, dirpath):
+                digests[dp.relative_to(lib_dir).as_posix()] = "<symlink>"
+            else:
+                kept.append(d)
+        dirnames[:] = kept
         for fname in sorted(filenames):
             fp = dirpath / fname
             rel = fp.relative_to(lib_dir).as_posix()
-            if not (rel.startswith("Specs/") or rel.startswith("Specs.")):
+            rel_l = rel.lower()
+            if not (rel_l.startswith("specs/") or rel_l.startswith("specs.")):
                 continue
             if is_symlink_or_junction(fp):
                 digests[rel] = "<symlink>"
@@ -1898,7 +3163,9 @@ def _snapshot_local_dep_build_artifacts(project_dir: Path) -> dict[str, dict[str
         lib_dir = dep_dir / ".lake" / "build" / "lib" / "lean"
         dep_key = dep_dir.as_posix()
         dep_digests: dict[str, str] = {}
-        if lib_dir.is_dir() and not is_reparse_or_escape(lib_dir, dep_dir / ".lake" / "build"):
+        if _has_reparse_prefix(dep_dir, (".lake", "build", "lib", "lean")):
+            dep_digests["<lib_dir>"] = "<symlink>"
+        elif lib_dir.is_dir():
             for dirpath_str, dirnames, filenames in os.walk(lib_dir, followlinks=False):
                 dirpath = Path(dirpath_str)
                 kept: list[str] = []
@@ -1946,8 +3213,9 @@ def _verify_sanity_module(
     if lean_path is None:
         return ["`lean` not found in toolchain bin or explicit PATH (CWD/workspace binaries are ignored)."]
     lc_args = ["env", str(checker_path)]
+    uses_mathlib = config.use_mathlib or _workspace_declares_mathlib_transitively(project_dir)
     if config.paranoid_kernels or (
-        not config.use_mathlib and _workspace_has_non_mathlib_external_packages(project_dir)
+        not uses_mathlib and _workspace_has_non_mathlib_external_packages(project_dir)
     ):
         lc_args.append("--fresh")
     lc_args.append("Specs.Sanity")
@@ -2023,13 +3291,13 @@ def _run_native_kernel_comparator_and_check(
     # Also kernel-check every COMPILED module from any local `path` `[[require]]` dependency
     for dep_dir in _collect_local_require_dep_dirs(project_dir):
         dep_olean_root = dep_dir / ".lake" / "build" / "lib" / "lean"
-        if not dep_olean_root.is_dir() or is_reparse_or_escape(dep_olean_root, dep_dir / ".lake" / "build" / "lib"):
+        if _has_reparse_prefix(dep_dir, (".lake", "build", "lib", "lean")) or not dep_olean_root.is_dir():
             continue
         for dirpath_str, dirnames, filenames in os.walk(dep_olean_root, followlinks=False):
             dirpath = Path(dirpath_str)
             dirnames.sort()
             for fname in sorted(filenames):
-                if not fname.endswith(".olean"):
+                if not fname.lower().endswith(".olean"):
                     continue
                 p = dirpath / fname
                 if is_symlink_or_junction(p) or not p.is_file():
@@ -2037,12 +3305,13 @@ def _run_native_kernel_comparator_and_check(
                 mod_name = ".".join(p.relative_to(dep_olean_root).with_suffix("").parts)
                 if mod_name and mod_name not in targets:
                     targets.append(mod_name)
+    uses_mathlib = config.use_mathlib or _workspace_declares_mathlib_transitively(project_dir)
     for mod in targets:
         # Use `--fresh` when `paranoid_kernels=True`, or when non-Mathlib external packages exist
         # without Mathlib (note: `--fresh` on `import Mathlib` replays all 9,000+ Mathlib modules
         # and is reserved for explicit `paranoid_kernels=True`).
         use_fresh = config.paranoid_kernels or (
-            not config.use_mathlib
+            not uses_mathlib
             and has_non_mathlib_pkgs
             and mod in {comp_cfg["solution_module"], "Specs.Sanity"}
         )
@@ -2076,7 +3345,7 @@ def _run_native_kernel_comparator_and_check(
     except (ValueError, FileNotFoundError) as exc:
         errors.append(str(exc))
         return False, check_ok, sorted(axioms_used), errors
-    cmp_timeout = 420 if config.use_mathlib else 180
+    cmp_timeout = 420 if uses_mathlib else 180
     rc, out, err = _run_subprocess(cmp_cmd, project_dir, timeout=cmp_timeout)
     comparator_ok = rc == 0 and "COMPARATOR_OK" in out
     if not comparator_ok:
@@ -2148,7 +3417,19 @@ def verify_lean_project(
         )
     errors.extend(_validate_comparator_config(comp_cfg, config))
     errors.extend(_validate_lakefile_toml(project_dir))
-    errors.extend(_validate_lake_manifest_json(project_dir))
+    mf_errors = _validate_lake_manifest_json(project_dir)
+    errors.extend(mf_errors)
+    if not mf_errors:
+        errors.extend(_verify_lake_packages_on_disk(project_dir))
+    if (
+        not config.paranoid_kernels
+        and (project_dir / ".lake" / "packages").is_dir()
+        and any((project_dir / ".lake" / "packages").iterdir())
+    ):
+        warnings.append(
+            "Pre-built `.olean` caches in `.lake/packages/` are trusted without full kernel replay "
+            "when `paranoid_kernels = false`; enable `paranoid_kernels = true` when verifying untrusted third-party Mathlib archives."
+        )
 
     extra_allowed = tuple(
         dict.fromkeys(
@@ -2218,7 +3499,8 @@ def verify_lean_project(
         specs_targets.append("Specs.Sanity")
     (project_dir / ".lake").mkdir(exist_ok=True)
     use_bwrap = has_bwrap and config.require_sandbox
-    build_timeout = 600 if config.use_mathlib else 300
+    uses_mathlib = config.use_mathlib or _workspace_declares_mathlib_transitively(project_dir)
+    build_timeout = 600 if uses_mathlib else 300
     try:
         specs_build_cmd = _maybe_sandbox_cmd(
             _lake_cmd(config, "build", *specs_targets, forbidden_root=project_dir),

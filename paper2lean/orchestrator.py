@@ -35,7 +35,16 @@ from .formalizer import (
 )
 from .ingest import ingest_latex
 from .lean_syntax import extract_declared_name, is_valid_lean_ident, split_declaration_head
-from .models import AuditFinding, NodeKind, NodeStatus, PaperDAG, PaperNode, VerificationReport
+from .models import (
+    AuditFinding,
+    FaultRecord,
+    FaultSeverity,
+    NodeKind,
+    NodeStatus,
+    PaperDAG,
+    PaperNode,
+    VerificationReport,
+)
 from .prover import (
     ProverBackend,
     WorkspaceTamperError,
@@ -51,6 +60,7 @@ from .verifier import (
     _check_lake_dir_safe,
     _validate_lake_manifest_json,
     _validate_lakefile_toml,
+    _verify_lake_packages_on_disk,
     audit_lean_source_text,
     extract_frozen_require_import_prefixes,
     verify_lean_project,
@@ -68,6 +78,40 @@ class PipelineRunResult:
     blueprint_path: Path
     audit_report_path: Path
     companion_tex_path: Path | None = None
+
+
+def _record_fault(
+    dag: PaperDAG,
+    node_id: str,
+    severity: FaultSeverity,
+    code: str,
+    message: str,
+) -> None:
+    """Append a deduplicated standing fault to `dag.known_faults`."""
+    for existing in dag.known_faults:
+        if (
+            not existing.repaired
+            and existing.node_id == node_id
+            and existing.code == code
+            and existing.message == message
+        ):
+            return
+    dag.known_faults.append(
+        FaultRecord(
+            node_id=node_id,
+            severity=severity,
+            code=code,
+            message=message,
+            repaired=False,
+        )
+    )
+
+
+def _mark_faults_repaired(dag: PaperDAG, code_prefixes: tuple[str, ...]) -> None:
+    """Mark previously logged pipeline faults as repaired once the corresponding stage passes."""
+    for f in dag.known_faults:
+        if not f.repaired and any(f.code.startswith(pref) for pref in code_prefixes):
+            f.repaired = True
 
 
 def save_state(dag: PaperDAG, state_path: Path) -> None:
@@ -189,7 +233,10 @@ def run_pipeline(
             if specs_already_frozen:
                 pre_resume_violations = verify_specs_manifest(workspace_dir)
                 pre_resume_violations.extend(_validate_lakefile_toml(workspace_dir))
-                pre_resume_violations.extend(_validate_lake_manifest_json(workspace_dir))
+                resume_mf_errs = _validate_lake_manifest_json(workspace_dir)
+                pre_resume_violations.extend(resume_mf_errs)
+                if not resume_mf_errs:
+                    pre_resume_violations.extend(_verify_lake_packages_on_disk(workspace_dir))
                 if not pre_resume_violations:
                     extra_allowed = tuple(
                         dict.fromkeys(
@@ -395,7 +442,7 @@ def run_pipeline(
                     raise WorkspaceTamperError(
                         "Formalizer backend tampered with `Proofs.lean` during Stage 3.5."
                     )
-                dropped_lean = sorted(post_ws_lean - pre_refactor_ws[0])
+                dropped_lean = sorted(set(post_ws_lean) - set(pre_refactor_ws[0]))
                 if dropped_lean:
                     for rel in dropped_lean:
                         if not _path_has_reparse_ancestor(workspace_dir, rel):
@@ -405,6 +452,18 @@ def run_pipeline(
                                 pass
                     raise WorkspaceTamperError(
                         f"Formalizer backend dropped unexpected Lean file(s) during Stage 3.5: {[str(p) for p in dropped_lean]}"
+                    )
+                modified_non_spec_lean = sorted(
+                    rel
+                    for rel, old_hash in pre_refactor_ws[0].items()
+                    if rel.parts[0].lower() != "specs"
+                    and rel.as_posix().lower() != "specs.lean"
+                    and post_ws_lean.get(rel) != old_hash
+                )
+                if modified_non_spec_lean:
+                    raise WorkspaceTamperError(
+                        f"Formalizer backend modified or deleted existing non-Specs Lean file(s) during Stage 3.5: "
+                        f"{[str(p) for p in modified_non_spec_lean]}"
                     )
                 post_pkg_digests, post_pkg_links = _snapshot_lake_packages_digests(workspace_dir)
                 if post_pkg_links or post_pkg_links != pre_refactor_pkg[1] or post_pkg_digests != pre_refactor_pkg[0]:
@@ -423,11 +482,22 @@ def run_pipeline(
             )
             dag.semantic_findings = list(findings)
             if semantic_ok:
+                _mark_faults_repaired(dag, ("STAGE4_",))
                 # Record post-audit spec digests (STANDARD.md Rule 4)
                 for nid in dag.topological_order:
                     n = dag.nodes[nid]
                     if n.kind != NodeKind.ASSUMPTION and n.lean_spec.strip():
                         n.spec_sha256_at_audit = spec_content_sha256(n.lean_spec)
+            else:
+                for f in findings:
+                    if f.severity == "error":
+                        _record_fault(
+                            dag,
+                            f.node_id,
+                            FaultSeverity.MAJOR,
+                            f"STAGE4_{f.code}",
+                            f.message,
+                        )
             save_state(dag, state_path)
             if semantic_ok:
                 # Materialize external Lake dependencies BEFORE freezing so `lake-manifest.json` is pinned
@@ -438,15 +508,31 @@ def run_pipeline(
 
         if semantic_ok:
             # Stage 5: Tiered proving (writes ONLY Proofs/Solution.lean; persists per-node progress)
-            prover_outcomes = prove_dag(
-                dag,
-                workspace_dir,
-                config,
-                backend=prover_backend,
-                escalation_callback=escalation_callback,
-                expected_digests=frozen_digests,
-                on_node_updated=lambda cur_dag: save_state(cur_dag, state_path),
-            )
+            try:
+                prover_outcomes = prove_dag(
+                    dag,
+                    workspace_dir,
+                    config,
+                    backend=prover_backend,
+                    escalation_callback=escalation_callback,
+                    expected_digests=frozen_digests,
+                    on_node_updated=lambda cur_dag: save_state(cur_dag, state_path),
+                )
+            except RuntimeError as exc:
+                if "Specs.Defs failed to build" in str(exc):
+                    for nid in dag.topological_order:
+                        if dag.nodes[nid].kind == NodeKind.DEFINITION:
+                            dag.nodes[nid].status = NodeStatus.FAILED
+                            dag.nodes[nid].escalation_reason = str(exc)[:300]
+                    _record_fault(
+                        dag,
+                        "<Specs/Defs.lean>",
+                        FaultSeverity.CRITICAL,
+                        "STAGE5_SPECS_BUILD_FAILED",
+                        str(exc)[:300],
+                    )
+                    save_state(dag, state_path)
+                raise
             write_solution_only(workspace_dir, dag)
             save_state(dag, state_path)
 
@@ -485,10 +571,16 @@ def run_pipeline(
                     workspace_dir, config, expected_digests=frozen_digests
                 )
                 if verification.accepted:
+                    _mark_faults_repaired(
+                        dag, ("STAGE5_SPECS_BUILD_FAILED", "STAGE6_VERIFICATION_FAILED")
+                    )
                     for nid in dag.topological_order:
                         node = dag.nodes[nid]
-                        if (
-                            node.kind not in {NodeKind.ASSUMPTION, NodeKind.DEFINITION}
+                        if node.kind == NodeKind.DEFINITION:
+                            node.status = NodeStatus.VERIFIED
+                            node.escalation_reason = ""
+                        elif (
+                            node.kind != NodeKind.ASSUMPTION
                             and not node.is_conjecture
                         ):
                             node.status = NodeStatus.VERIFIED
@@ -497,15 +589,40 @@ def run_pipeline(
                             node.status = NodeStatus.SPEC_FROZEN
                     dag.audit_log.append("Stage 6 hardened verification ACCEPTED.")
                 elif escalated_nodes:
+                    for esc_nid in escalated_nodes:
+                        _record_fault(
+                            dag,
+                            esc_nid,
+                            FaultSeverity.MAJOR,
+                            "STAGE6_VERIFICATION_FAILED",
+                            f"Verification blocked by escalated node `{esc_nid}`.",
+                        )
                     dag.audit_log.append(
                         f"Stage 6 verification rejected due to {len(escalated_nodes)} "
                         f"escalated node(s): {escalated_nodes}. Completed proofs preserved for --resume."
                     )
                 else:
+                    specs_build_failed = not verification.build_ok and any(
+                        "lake build (Specs)" in e or "Specs.Sanity" in e for e in verification.errors
+                    )
                     for nid in dag.topological_order:
                         node = dag.nodes[nid]
                         if node.status == NodeStatus.PROVED:
                             node.status = NodeStatus.FAILED
+                        elif specs_build_failed and node.kind == NodeKind.DEFINITION:
+                            node.status = NodeStatus.FAILED
+                            node.escalation_reason = (
+                                "; ".join(verification.errors[:2])[:300]
+                                if verification.errors
+                                else "Specs build failed in Stage 6."
+                            )
+                    _record_fault(
+                        dag,
+                        "<Stage6>",
+                        FaultSeverity.CRITICAL,
+                        "STAGE6_VERIFICATION_FAILED",
+                        "; ".join(verification.errors[:3])[:400] or "Stage 6 verification rejected.",
+                    )
                     dag.audit_log.append(
                         f"Stage 6 hardened verification REJECTED: {'; '.join(verification.errors[:3])}"
                     )
@@ -523,7 +640,7 @@ def run_pipeline(
                 catalog_dag(dag)
                 ballooning_findings: list[BallooningFinding] = scan_ballooning(dag, workspace_dir)
                 bridge_orders: list[BridgeWorkOrder] = scan_overlapping_definitions(
-                    dag, record_faults=False
+                    dag, record_faults=True
                 )
                 compute_faithfulness_scores(
                     dag, faithfulness_threshold=config.faithfulness_threshold

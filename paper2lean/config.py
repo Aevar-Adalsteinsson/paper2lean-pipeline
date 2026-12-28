@@ -195,7 +195,7 @@ class PipelineConfig:
     require_non_vacuity_witnesses: bool = True
     junk_value_strict: bool = True
     extra_kernels: list[list[str]] = field(default_factory=list)
-    faithfulness_threshold: float = 0.0
+    faithfulness_threshold: float = 0.70
 
     def __post_init__(self) -> None:
         if not is_official_lean_toolchain(self.lean_toolchain):

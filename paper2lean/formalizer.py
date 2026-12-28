@@ -114,7 +114,7 @@ ALLOWED_SPECS_CHILDREN: frozenset[str] = frozenset({"Defs.lean", "Challenge.lean
 
 
 def _validate_toml_token(value: str, label: str) -> str:
-    if not _SAFE_TOML_TOKEN_RE.match(value) or ".." in value or value in {".", ".."}:
+    if not _SAFE_TOML_TOKEN_RE.fullmatch(value) or ".." in value or value in {".", ".."}:
         raise ValueError(f"Unsafe {label} value for lakefile.toml: {value!r}")
     return value
 
@@ -272,7 +272,7 @@ def _collect_local_lake_packages(dag: PaperDAG) -> tuple[list[tuple[str, Path]],
                     dep_name = ""
             if not dep_name:
                 dep_name = re.sub(r"[^A-Za-z0-9_.-]", "_", hit.library or root.name).strip("_")
-            if not dep_name or not _SAFE_TOML_TOKEN_RE.match(dep_name):
+            if not dep_name or not _SAFE_TOML_TOKEN_RE.fullmatch(dep_name) or ".." in dep_name:
                 continue
             if dep_name.lower() == "mathlib":
                 continue
@@ -314,6 +314,7 @@ def materialize_external_dependencies(project_dir: Path, config: PipelineConfig)
         _lake_cmd,
         _validate_lake_manifest_json,
         _validate_lakefile_toml,
+        _workspace_declares_mathlib_transitively,
     )
 
     if not has_external_lake_dependencies(project_dir, config):
@@ -321,6 +322,11 @@ def materialize_external_dependencies(project_dir: Path, config: PipelineConfig)
     project_dir = project_dir.resolve()
     if (project_dir / "lakefile.lean").exists() or is_symlink_or_junction(project_dir / "lakefile.lean"):
         raise RuntimeError("ROGUE_LAKEFILE_LEAN: refusing `lake update` while `lakefile.lean` exists.")
+    tc_path = project_dir / "lean-toolchain"
+    if not tc_path.is_file() or is_reparse_or_escape(tc_path, project_dir):
+        raise RuntimeError(
+            "MISSING_TOOLCHAIN: `lean-toolchain` must be a regular non-symlink file before `lake update`."
+        )
     tc_err = verify_workspace_toolchain_file(project_dir)
     if tc_err:
         raise RuntimeError(tc_err)
@@ -329,13 +335,29 @@ def materialize_external_dependencies(project_dir: Path, config: PipelineConfig)
         raise RuntimeError(
             f"Unsafe `lakefile.toml` before materialization: {'; '.join(lf_errs[:4])}"
         )
-    if (project_dir / "lake-manifest.json").exists() or is_symlink_or_junction(
+    has_manifest_before = (project_dir / "lake-manifest.json").exists() or is_symlink_or_junction(
         project_dir / "lake-manifest.json"
-    ):
+    )
+    if has_manifest_before:
         mf_errs = _validate_lake_manifest_json(project_dir)
         if mf_errs:
             raise RuntimeError(
                 f"Unsafe `lake-manifest.json` before materialization: {'; '.join(mf_errs[:4])}"
+            )
+    if subprocess.run is _ORIG_SUBPROCESS_RUN:
+        from .verifier import _verify_lake_packages_on_disk
+
+        # When `lake-manifest.json` was intentionally deleted by `scaffold_lean_workspace` after a
+        # `lakefile.toml` change, still audit pre-existing `.lake/packages/*` for symlinks, `<pkg>/.lake`,
+        # and `.git/{config,hooks,info,refs}` hygiene before running `lake update`, then run the full
+        # cryptographic Merkle verification immediately after `lake update` finishes.
+        pkg_errs = _verify_lake_packages_on_disk(
+            project_dir,
+            allow_unlisted_pending_update=(not has_manifest_before),
+        )
+        if pkg_errs:
+            raise RuntimeError(
+                f"Unsafe `.lake/packages/` before materialization: {'; '.join(pkg_errs[:4])}"
             )
     lake_viols = _check_lake_dir_safe(project_dir)
     if lake_viols:
@@ -346,15 +368,20 @@ def materialize_external_dependencies(project_dir: Path, config: PipelineConfig)
     mathlib_dir = pkgs_dir / "mathlib"
     if is_reparse_or_escape(mathlib_dir, pkgs_dir):
         raise RuntimeError("FORBIDDEN_SYMLINK: `.lake/packages/mathlib` must not be a symlink/junction.")
+    uses_mathlib = config.use_mathlib or _workspace_declares_mathlib_transitively(project_dir)
     needs_update = not (project_dir / "lake-manifest.json").exists() or (
-        config.use_mathlib and not mathlib_dir.exists()
+        uses_mathlib and not mathlib_dir.exists()
     )
     allow_mock = subprocess.run is not _ORIG_SUBPROCESS_RUN
     if needs_update:
-        upd_timeout = 900 if config.use_mathlib else 300
+        upd_timeout = 900 if uses_mathlib else 300
         try:
             upd_cmd = _lake_cmd(
-                config, "update", forbidden_root=project_dir, allow_mock_fallback=allow_mock
+                config,
+                "update",
+                "--keep-toolchain",
+                forbidden_root=project_dir,
+                allow_mock_fallback=allow_mock,
             )
         except FileNotFoundError as exc:
             raise RuntimeError(str(exc)) from exc
@@ -375,10 +402,18 @@ def materialize_external_dependencies(project_dir: Path, config: PipelineConfig)
                 raise RuntimeError(
                     f"Unsafe `lake-manifest.json` generated by `lake update`: {'; '.join(post_mf_errs[:4])}"
                 )
+        if subprocess.run is _ORIG_SUBPROCESS_RUN:
+            from .verifier import _verify_lake_packages_on_disk
+
+            post_pkg_errs = _verify_lake_packages_on_disk(project_dir)
+            if post_pkg_errs:
+                raise RuntimeError(
+                    f"Unsafe `.lake/packages/` after `lake update`: {'; '.join(post_pkg_errs[:4])}"
+                )
 
     # Independently verify required Mathlib prebuilt `.olean` cache is unpacked (checking targeted
     # module `.olean`s when `mathlib_imports` is set, or umbrella `Mathlib.olean` otherwise).
-    if config.use_mathlib:
+    if uses_mathlib:
         olean_root = mathlib_dir / ".lake" / "build" / "lib" / "lean"
         target_mods = [m.strip() for m in config.mathlib_imports if m.strip()] or ["Mathlib"]
         required_oleans = [olean_root.joinpath(*mod.split(".")).with_suffix(".olean") for mod in target_mods]
@@ -411,14 +446,113 @@ def materialize_mathlib_dependencies(project_dir: Path, config: PipelineConfig) 
     materialize_external_dependencies(project_dir, config)
 
 
+LOCAL_DEP_MANIFEST_PREFIX: str = "@local_dep:"
+_LOCAL_DEP_ROOT_CONFIG_FILES: tuple[str, ...] = (
+    "lakefile.toml",
+    "lake-manifest.json",
+    "lean-toolchain",
+)
+
+
+def compute_local_deps_digests(project_dir: Path) -> tuple[dict[str, str], list[str]]:
+    """Compute deterministic composite SHA-256 digests for all audited local `path` `[[require]]`
+    dependencies (pinning `lakefile.toml`, optional `lake-manifest.json`/`lean-toolchain`, and every
+    non-`.lake` `.lean` source file so post-freeze edits cannot weaken imported definitions)."""
+    from .verifier import _collect_local_require_dep_map
+
+    dep_map = _collect_local_require_dep_map(project_dir)
+    digests: dict[str, str] = {}
+    violations: list[str] = []
+    for dep_name, dep_dir in sorted(dep_map.items()):
+        dep_key = f"{LOCAL_DEP_MANIFEST_PREFIX}{dep_name}"
+        if not dep_dir.is_dir():
+            violations.append(f"FROZEN_LOCAL_DEP_MISSING: local dependency `{dep_name}` dir missing.")
+            continue
+        if (dep_dir / "lakefile.lean").exists() or is_symlink_or_junction(dep_dir / "lakefile.lean"):
+            violations.append(
+                f"ROGUE_REQUIRE_LAKEFILE_LEAN: local dependency `{dep_name}` contains executable `lakefile.lean`."
+            )
+            continue
+        file_entries: list[list[str]] = []
+        dep_has_err = False
+        for cfg_name in _LOCAL_DEP_ROOT_CONFIG_FILES:
+            cfg_p = dep_dir / cfg_name
+            if is_reparse_or_escape(cfg_p, dep_dir):
+                violations.append(
+                    f"FORBIDDEN_SYMLINK: local dependency `{dep_name}/{cfg_name}` must not be a symlink."
+                )
+                dep_has_err = True
+                break
+            if cfg_p.is_file():
+                try:
+                    file_entries.append([cfg_name, _sha256_file(cfg_p)])
+                except OSError as exc:
+                    violations.append(f"FROZEN_LOCAL_DEP_READ_ERROR: `{dep_name}/{cfg_name}`: {exc}")
+                    dep_has_err = True
+                    break
+            elif cfg_name == "lakefile.toml":
+                violations.append(f"FROZEN_LOCAL_DEP_MISSING: `{dep_name}/lakefile.toml` missing.")
+                dep_has_err = True
+                break
+        if dep_has_err:
+            continue
+
+        for dp_str, dnames, fnames in os.walk(dep_dir, followlinks=False):
+            dp = Path(dp_str)
+            if dp == dep_dir:
+                dnames[:] = [d for d in sorted(dnames) if d != ".lake"]
+            else:
+                dnames.sort()
+            kept_d: list[str] = []
+            for d in dnames:
+                cand_d = dp / d
+                if is_reparse_or_escape(cand_d, dp):
+                    violations.append(
+                        f"FORBIDDEN_SYMLINK: local dependency `{dep_name}/{cand_d.relative_to(dep_dir).as_posix()}` must not be a symlink."
+                    )
+                    dep_has_err = True
+                else:
+                    kept_d.append(d)
+            dnames[:] = kept_d
+            for fn in sorted(fnames):
+                fp = dp / fn
+                rel_posix = fp.relative_to(dep_dir).as_posix()
+                if is_symlink_or_junction(fp):
+                    violations.append(
+                        f"FORBIDDEN_SYMLINK: local dependency `{dep_name}/{rel_posix}` must not be a symlink."
+                    )
+                    dep_has_err = True
+                    continue
+                if fn.lower().endswith(".lean") and fp.is_file():
+                    try:
+                        file_entries.append([rel_posix, _sha256_file(fp)])
+                    except OSError as exc:
+                        violations.append(f"FROZEN_LOCAL_DEP_READ_ERROR: `{dep_name}/{rel_posix}`: {exc}")
+                        dep_has_err = True
+        if dep_has_err:
+            continue
+        file_entries.sort()
+        payload = json.dumps(
+            {"dep_dir": str(dep_dir.resolve()), "files": file_entries},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        digests[dep_key] = hashlib.sha256(payload).hexdigest()
+    return digests, violations
+
+
 def compute_specs_digests(project_dir: Path) -> dict[str, str]:
-    """Compute SHA-256 digests for all required frozen spec/config files."""
+    """Compute SHA-256 digests for all required frozen spec/config files and local path dependencies."""
     digests: dict[str, str] = {}
     for rel in FROZEN_SPEC_FILES:
         p = project_dir / rel
         if not p.is_file():
             raise FileNotFoundError(f"Expected spec file missing before freeze: {p}")
         digests[rel] = _sha256_file(p)
+    local_digests, local_errs = compute_local_deps_digests(project_dir)
+    if local_errs:
+        raise ValueError(f"Unsafe local dependency before freeze: {'; '.join(local_errs[:4])}")
+    digests.update(local_digests)
     return digests
 
 
@@ -426,10 +560,11 @@ def freeze_specs_manifest(
     project_dir: Path,
     manifest_path: Path | None = None,
 ) -> tuple[Path, dict[str, str]]:
-    """Record SHA-256 digests of all frozen spec/config files and mark them read-only."""
+    """Record SHA-256 digests of all frozen spec/config files (plus local path deps) and mark workspace files read-only."""
     digests = compute_specs_digests(project_dir)
-    for rel in digests:
-        _set_writable(project_dir / rel, False)
+    for rel in FROZEN_SPEC_FILES:
+        if rel in digests:
+            _set_writable(project_dir / rel, False)
 
     out_path = manifest_path or (project_dir / ".specs_manifest.json")
     safe_write_text(out_path, json.dumps(digests, indent=2, sort_keys=True) + "\n", out_path.parent)
@@ -475,8 +610,8 @@ def verify_specs_manifest(
                     )
 
     expected: dict[str, str] | None = expected_digests
+    mpath = manifest_path or (project_dir / ".specs_manifest.json")
     if expected is None:
-        mpath = manifest_path or (project_dir / ".specs_manifest.json")
         if is_reparse_or_escape(mpath, mpath.parent):
             violations.append(f"FORBIDDEN_SYMLINK: `{mpath.name}` must not be a symlink.")
             return violations
@@ -497,12 +632,54 @@ def verify_specs_manifest(
         except (OSError, json.JSONDecodeError) as exc:
             violations.append(f"MALFORMED_SPECS_MANIFEST: failed to parse manifest: {exc}")
             return violations
+    elif not allow_missing_manifest:
+        # Even when in-memory `expected_digests` are provided, verify on-disk `.specs_manifest.json`
+        # was not deleted, symlinked, or rewritten with forged digests by an untrusted agent.
+        if is_reparse_or_escape(mpath, mpath.parent):
+            violations.append(f"FORBIDDEN_SYMLINK: `{mpath.name}` must not be a symlink.")
+        elif not mpath.exists():
+            violations.append(f"MISSING_SPECS_MANIFEST: `{mpath.name}` is missing (fail-closed).")
+        elif not mpath.is_file():
+            violations.append(f"MALFORMED_SPECS_MANIFEST: `{mpath.name}` is not a regular file.")
+        else:
+            try:
+                raw_disk = json.loads(mpath.read_text(encoding="utf-8"))
+                if not isinstance(raw_disk, dict):
+                    violations.append("MALFORMED_SPECS_MANIFEST: manifest root is not a JSON object.")
+                else:
+                    disk_expected = {str(k): str(v) for k, v in raw_disk.items()}
+                    if disk_expected != expected:
+                        violations.append(
+                            f"FROZEN_SPEC_TAMPERED: `{mpath.name}` contents differ from frozen expected digests."
+                        )
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                violations.append(f"MALFORMED_SPECS_MANIFEST: failed to parse manifest: {exc}")
 
     for req_file in FROZEN_SPEC_FILES:
         if req_file not in expected:
             violations.append(f"INCOMPLETE_SPECS_MANIFEST: missing required entry `{req_file}`")
 
+    current_local_deps, local_dep_errs = compute_local_deps_digests(project_dir)
+    violations.extend(local_dep_errs)
+    for dep_key in current_local_deps:
+        if dep_key not in expected:
+            violations.append(
+                f"INCOMPLETE_SPECS_MANIFEST: missing required local dependency pin `{dep_key}`"
+            )
+
     for rel, expected_hash in expected.items():
+        if rel.startswith(LOCAL_DEP_MANIFEST_PREFIX):
+            if rel not in current_local_deps:
+                if not local_dep_errs:
+                    violations.append(
+                        f"FROZEN_SPEC_TAMPERED: pinned local dependency `{rel}` missing or removed"
+                    )
+            elif current_local_deps[rel] != expected_hash:
+                violations.append(
+                    f"FROZEN_SPEC_TAMPERED: local dependency `{rel}` sources/config changed "
+                    f"({current_local_deps[rel][:12]} != {expected_hash[:12]})"
+                )
+            continue
         if rel not in ALLOWED_MANIFEST_KEYS:
             violations.append(f"INVALID_MANIFEST_KEY: unexpected path `{rel}` in manifest")
             continue
@@ -1330,7 +1507,10 @@ def verify_spec_equivalence(
         tmp_path = Path(tf.name)
 
     try:
-        eff_timeout = max(timeout_s, 120) if config.use_mathlib else timeout_s
+        from .verifier import _workspace_declares_mathlib_transitively
+
+        uses_mathlib = config.use_mathlib or _workspace_declares_mathlib_transitively(project_dir)
+        eff_timeout = max(timeout_s, 120) if uses_mathlib else timeout_s
         cmd = _maybe_sandbox_cmd(
             _lake_cmd(
                 config,

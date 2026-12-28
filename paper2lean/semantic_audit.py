@@ -217,8 +217,9 @@ def _is_binary_minus(cleaned: str, idx: int) -> bool:
 
 def _has_unguarded_nat_sub(inspect_target: str, hyps_region: str) -> bool:
     """Detect unguarded Nat subtraction while ignoring unary `-1` and Int-only `-` in mixed specs."""
+    clean_hyps = _strip_negated_clauses(hyps_region)
     if re.search(r"\bNat\.sub\b", inspect_target):
-        return not bool(_NAT_GUARD_RE.search(hyps_region))
+        return not bool(_NAT_GUARD_RE.search(clean_hyps))
 
     nat_vars = _extract_nat_binder_vars(inspect_target)
     if not nat_vars and not _NAT_BINDER_RE.search(inspect_target):
@@ -232,6 +233,7 @@ def _has_unguarded_nat_sub(inspect_target: str, hyps_region: str) -> bool:
         after = inspect_target[m.end() :].lstrip()
         lhs_m = re.search(r"([^\W\d][\w']*)$", before)
         rhs_m = re.match(r"^([^\W\d][\w']*)", after)
+        rhs_lit_m = re.match(r"^(\d+)\b", after)
         lhs = lhs_m.group(1) if lhs_m else ""
         rhs = rhs_m.group(1) if rhs_m else ""
 
@@ -270,28 +272,91 @@ def _has_unguarded_nat_sub(inspect_target: str, hyps_region: str) -> bool:
             if not near_nat:
                 continue
 
-        # Check per-variable order guard when simple Nat variables are involved
-        relevant_vars = [v for v, is_n in ((lhs, lhs_nat), (rhs, rhs_nat)) if is_n]
-        if relevant_vars:
-            guarded = any(
-                re.search(
-                    rf"(?:\b{re.escape(v)}\b\s*(?:≤|<=|≥|>=|<|(?<![-=|])>)|"
-                    rf"(?:≤|<=|≥|>=|<|(?<![-=|])>)\s*\b{re.escape(v)}\b|"
-                    rf"\bNat\.le\b[^\n]*\b{re.escape(v)}\b)",
-                    hyps_region,
+        # Check meaningful order guard (rejecting negated guards and vacuous `0 ≤ a` / `b ≤ 10` bounds)
+        if rhs_nat:
+            rv = re.escape(rhs)
+            if lhs_nat:
+                # When both operands are Nat vars (`a - b`), reject constant upper bounds like `b ≤ 10`;
+                # require `rhs` bounded above by a variable/expression (e.g. `b ≤ a`, `b < a`, `b ≤ c`)
+                guarded = bool(
+                    re.search(
+                        rf"(?:\b{rv}\b\s*(?:≤|<=|<)\s*[^\W\d][\w']*|"
+                        rf"[^\W\d][\w']*\s*(?:≥|>=|(?<![-=|])>)\s*\b{rv}\b|"
+                        rf"\bNat\.le\s+{rv}\s+[^\W\d][\w']*)",
+                        clean_hyps,
+                    )
                 )
-                for v in relevant_vars
+            else:
+                guarded = bool(
+                    re.search(
+                        rf"(?:\b{rv}\b\s*(?:≤|<=|<)\s*(?!0\b)[^\s,;)]+|"
+                        rf"[^\s,(]+\s*(?:≥|>=|(?<![-=|])>)\s*\b{rv}\b|"
+                        rf"\bNat\.le\s+{rv}\b)",
+                        clean_hyps,
+                    )
+                )
+            if not guarded:
+                return True
+        elif lhs_nat:
+            lv = re.escape(lhs)
+            if rhs_lit_m and int(rhs_lit_m.group(1)) == 0:
+                continue
+            # Require a genuine lower bound on `lhs` (e.g. `1 ≤ a`, `0 < a`, `k ≤ a`, `a ≥ 1`, `a > 0`)
+            guarded = bool(
+                re.search(
+                    rf"(?:(?:{_POS_LIT}|[^\W\d][\w']*)\s*(?:≤|<=)\s*\b{lv}\b|"
+                    rf"(?:{_NONNEG_LIT}|[^\W\d][\w']*)\s*<\s*\b{lv}\b|"
+                    rf"\b{lv}\b\s*(?:≥|>=)\s*(?:{_POS_LIT}|[^\W\d][\w']*)(?!\s*-)|"
+                    rf"\b{lv}\b\s*(?<![-=|])>\s*(?:{_NONNEG_LIT}|[^\W\d][\w']*)(?!\s*-)|"
+                    rf"\bNat\.le\s+(?:{_POS_LIT}|[^\W\d][\w']*)\s+\b{lv}\b)",
+                    clean_hyps,
+                )
             )
             if not guarded:
                 return True
-        elif not _NAT_GUARD_RE.search(hyps_region):
+        elif not _NAT_GUARD_RE.search(clean_hyps):
             return True
     return False
 
 
 def _strip_negated_clauses(hyps_region: str) -> str:
-    """Remove negated propositions (`¬ (...)` / `Not (...)`) and spaced negative literals (`- 1`) from guard matching."""
-    cleaned = re.sub(r"(?:¬|\bNot\b)\s*\([^()]*\)", " ", hyps_region)
+    """Remove negated propositions (balanced nested `¬ (...)` / `Not (...)` AND unparenthesized
+    `¬ 0 < x`, `¬ b ≤ a`, `¬ Nat.le b a`, `¬ NeZero x`, `¬ Pos x`) and normalize spaced negative literals."""
+    # 1. Depth-tracking removal of arbitrarily-nested `¬ (...)` / `Not (...)`
+    out: list[str] = []
+    i = 0
+    n = len(hyps_region)
+    neg_re = re.compile(r"(?:¬|\bNot\b)\s*\(")
+    while i < n:
+        m = neg_re.search(hyps_region, i)
+        if not m:
+            out.append(hyps_region[i:])
+            break
+        out.append(hyps_region[i : m.start()])
+        depth = 1
+        j = m.end()
+        while j < n and depth > 0:
+            if hyps_region[j] == "(":
+                depth += 1
+            elif hyps_region[j] == ")":
+                depth -= 1
+            j += 1
+        out.append(" ")
+        i = j
+    cleaned = "".join(out)
+    # 2. Strip unparenthesized negated comparisons & predicates (`¬ 0 < x`, `¬ b ≤ a`, `¬ Nat.le b a`)
+    atom = r"(?:\([^()]+\)|[^\s,;:()]+)"
+    cleaned = re.sub(
+        rf"(?:¬|\bNot\b)\s*{atom}(?:\s*(?:≤|<=|≥|>=|<|(?<![-=|])>|=|≠|!=|∈)\s*{atom})+",
+        " ",
+        cleaned,
+    )
+    cleaned = re.sub(
+        rf"(?:¬|\bNot\b)\s*\b(?:Nat\.le|NeZero|Pos)\b(?:\s+{atom}){{1,2}}",
+        " ",
+        cleaned,
+    )
+    # 3. Normalize spaced negative literals (`- 1` -> `-1`)
     cleaned = re.sub(r"(?<![\w')\]}])-\s+(?=\d)", "-", cleaned)
     return cleaned
 
@@ -388,6 +453,10 @@ def _extract_simple_denom_or_arg(after: str) -> tuple[str, str]:
                 elif idepth == 0 and ch == ":":
                     inner = inner[:i].strip()
                     break
+            if re.match(r"^-\s*\d+(?:\.\d+)?$", inner):
+                return "neg_lit", ""
+            if re.match(r"^0+(?:\.0+)?$", inner):
+                return "zero_lit", ""
             if re.match(rf"^{_POS_LIT}$", inner):
                 return "pos_lit", ""
             if _PURE_POS_CALL_RE.fullmatch(inner):
@@ -395,6 +464,10 @@ def _extract_simple_denom_or_arg(after: str) -> tuple[str, str]:
             if re.match(r"^[^\W\d][\w']*$", inner):
                 return "var", inner
             return "complex", ""
+    if re.match(r"^-\s*\d+(?:\.\d+)?(?![\w.])", s):
+        return "neg_lit", ""
+    if re.match(r"^0+(?:\.0+)?(?![\w.])", s):
+        return "zero_lit", ""
     id_m = re.match(r"^([^\W\d][\w']*)\b(?!\s*[\.\(])", s)
     if id_m:
         return "var", id_m.group(1)
@@ -407,6 +480,8 @@ def _has_unguarded_div_in_spec(inspect_target: str, hyps_region: str) -> bool:
     for m in re.finditer(r"(?<![/:\\])/(?![/\\-])", inspect_target):
         after = inspect_target[m.end() :]
         kind, name = _extract_simple_denom_or_arg(after)
+        if kind == "zero_lit":
+            return True
         if kind == "pos_lit":
             continue
         if kind == "var":
@@ -427,6 +502,12 @@ def _has_unguarded_real_fn(
     for m in re.finditer(rf"\b{re.escape(fn_name)}\b", inspect_target):
         after = inspect_target[m.end() :]
         kind, name = _extract_simple_denom_or_arg(after)
+        if kind == "neg_lit":
+            return True
+        if kind == "zero_lit":
+            if strict_pos:
+                return True
+            continue
         if kind == "pos_lit":
             continue
         if kind == "var":
@@ -706,7 +787,7 @@ def lint_node_spec(node: PaperNode, config: PipelineConfig) -> list[AuditFinding
             )
         )
 
-    if _BANG_RE.search(inspect_target) and not _BANG_GUARD_RE.search(hyps_region):
+    if _BANG_RE.search(inspect_target) and not _BANG_GUARD_RE.search(_strip_negated_clauses(hyps_region)):
         findings.append(
             AuditFinding(
                 severity=sev,
@@ -717,9 +798,19 @@ def lint_node_spec(node: PaperNode, config: PipelineConfig) -> list[AuditFinding
             )
         )
 
-    # 3. Audit sanity_checks with the unified verifier ruleset (no exemptions: 0 sorry/meta/unsafe)
+    # 3. Audit sanity_checks with the unified verifier ruleset (no exemptions: 0 sorry/meta/unsafe,
+    #    no scope/notation leaks, and strictly 1 top-level declaration per sanity check)
     for check in node.sanity_checks:
         check_violations = audit_lean_source_text(check, f"sanity:{node.id}")
+        check_clean = normalize_guillemets(strip_lean_comments(check))
+        if _SPEC_FORBIDDEN_CMD_RE.search(check_clean):
+            check_violations.append(
+                "Sanity check must not contain scope/notation commands (`namespace`/`open`/`notation`/`variable`/`import`)."
+            )
+        if count_top_level_declarations(check) != 1:
+            check_violations.append(
+                f"Sanity check must contain exactly 1 top-level Lean declaration (found {count_top_level_declarations(check)})."
+            )
         if check_violations:
             findings.append(
                 AuditFinding(
@@ -728,7 +819,7 @@ def lint_node_spec(node: PaperNode, config: PipelineConfig) -> list[AuditFinding
                     node_id=node.id,
                     message="Sanity check / non-vacuity witness failed audit: "
                     + "; ".join(check_violations),
-                    suggestion="Provide a complete, sorry-free witness proof (e.g. `by omega`, `by decide`, `rfl`).",
+                    suggestion="Provide a single, complete, sorry-free witness proof (e.g. `example : ... := by decide`).",
                 )
             )
 

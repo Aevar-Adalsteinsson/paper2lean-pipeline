@@ -3972,6 +3972,1371 @@ class GoldenLibraryTests(unittest.TestCase):
             self.assertFalse(ok_defs)
             self.assertIn("Unsafe workspace Lake config", msg_defs)
 
+    def test_final_review_round1_high_medium_and_low_fixes(self) -> None:
+        import re
+        import subprocess
+        from paper2lean.catalog import compute_faithfulness_scores
+        from paper2lean.cleanup import scan_ballooning
+        from paper2lean.exporter import _safe_truncate_latex, export_audit_report
+        from paper2lean.models import DecisionCard, FaultRecord, FaultSeverity, VerificationReport
+        from paper2lean.referee import ProbeResult, Referee
+        from paper2lean.verifier import (
+            _validate_lake_manifest_json,
+            _verify_lake_packages_on_disk,
+        )
+
+        # HIGH-1: Manifest completeness, strict mathlib4 URL pinning, and on-disk `.lake/packages/` verification
+        good_sha = "0123456789abcdef0123456789abcdef01234567"
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws_h1"
+            ws.mkdir()
+            (ws / "lakefile.toml").write_text(
+                'name = "P"\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n'
+                '[[require]]\nname = "mathlib"\nscope = "leanprover-community"\nrev = "v4.37.0-rc1"\n'
+                '[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                encoding="utf-8",
+            )
+            # Empty packages list when mathlib is required -> MISSING_MANIFEST_REQUIRE
+            (ws / "lake-manifest.json").write_text(
+                json.dumps(
+                    {"version": "1.3.0", "packagesDir": ".lake/packages", "lakeDir": ".lake", "name": "P", "packages": []}
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(any("MISSING_MANIFEST_REQUIRE" in e for e in _validate_lake_manifest_json(ws)))
+
+            # Wrong repo for `mathlib` -> UNTRUSTED_MANIFEST_GIT_URL
+            (ws / "lake-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1.3.0",
+                        "packagesDir": ".lake/packages",
+                        "lakeDir": ".lake",
+                        "name": "P",
+                        "packages": [
+                            {
+                                "type": "git",
+                                "name": "mathlib",
+                                "url": "https://github.com/leanprover-community/aesop",
+                                "rev": good_sha,
+                                "configFile": "lakefile.lean",
+                                "subDir": None,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(any("UNTRUSTED_MANIFEST_GIT_URL" in e for e in _validate_lake_manifest_json(ws)))
+
+            # On-disk `.lake/packages/evil` undeclared dir & `.lake/packages/evil.lean` file -> REJECTED
+            (ws / ".lake" / "packages" / "evil").mkdir(parents=True)
+            (ws / ".lake" / "packages" / "evil.lean").write_text("def x := 1\n", encoding="utf-8")
+            disk_errs = _verify_lake_packages_on_disk(ws)
+            self.assertTrue(any("UNDECLARED_LAKE_PACKAGE" in e for e in disk_errs), disk_errs)
+            self.assertTrue(any("UNEXPECTED_LAKE_PACKAGE_FILE" in e for e in disk_errs), disk_errs)
+
+            # Real mini git repo under `.lake/packages/mathlib`: clean at exact SHA passes,
+            # dirty worktree or mismatched SHA fails closed!
+            import shutil
+
+            shutil.rmtree(ws / ".lake" / "packages")
+            pkg_m = ws / ".lake" / "packages" / "mathlib"
+            pkg_m.mkdir(parents=True)
+            git_exe = shutil.which("git")
+            if git_exe:
+                subprocess.run([git_exe, "-C", str(pkg_m), "init", "-q"], check=True)
+                subprocess.run([git_exe, "-C", str(pkg_m), "config", "user.email", "t@example.com"], check=True)
+                subprocess.run([git_exe, "-C", str(pkg_m), "config", "user.name", "T"], check=True)
+                subprocess.run(
+                    [
+                        git_exe,
+                        "-C",
+                        str(pkg_m),
+                        "remote",
+                        "add",
+                        "origin",
+                        "https://github.com/leanprover-community/mathlib4",
+                    ],
+                    check=True,
+                )
+                (pkg_m / "lakefile.lean").write_text("-- clean\n", encoding="utf-8", newline="\n")
+                subprocess.run([git_exe, "-C", str(pkg_m), "-c", "core.autocrlf=false", "add", "lakefile.lean"], check=True)
+                subprocess.run([git_exe, "-C", str(pkg_m), "commit", "-q", "-m", "init"], check=True)
+                real_sha = subprocess.run(
+                    [git_exe, "-C", str(pkg_m), "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+                (ws / "lake-manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "version": "1.3.0",
+                            "packagesDir": ".lake/packages",
+                            "lakeDir": ".lake",
+                            "name": "P",
+                            "packages": [
+                                {
+                                    "type": "git",
+                                    "name": "mathlib",
+                                    "url": "https://github.com/leanprover-community/mathlib4",
+                                    "rev": real_sha,
+                                    "configFile": "lakefile.lean",
+                                    "subDir": None,
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                self.assertEqual(_verify_lake_packages_on_disk(ws), [])
+                # Tamper `.git/config` with `core.fsmonitor` -> blocked BEFORE invoking `git`!
+                cfg_p = pkg_m / ".git" / "config"
+                orig_cfg = cfg_p.read_text(encoding="utf-8")
+                cfg_p.write_text(orig_cfg + "\tfsmonitor = calc.exe\n", encoding="utf-8")
+                self.assertTrue(
+                    any("DISALLOWED_PACKAGE_GIT_KEY" in e for e in _verify_lake_packages_on_disk(ws))
+                )
+                # Git boolean truthiness `core.symlinks = yes` -> UNSAFE_PACKAGE_GIT_CORE
+                cfg_p.write_text(
+                    re.sub(r"symlinks\s*=\s*false", "symlinks = yes", orig_cfg),
+                    encoding="utf-8",
+                )
+                if "symlinks = yes" not in cfg_p.read_text(encoding="utf-8"):
+                    cfg_p.write_text(orig_cfg.replace("[core]\n", "[core]\n\tsymlinks = yes\n"), encoding="utf-8")
+                self.assertTrue(
+                    any("UNSAFE_PACKAGE_GIT_CORE" in e for e in _verify_lake_packages_on_disk(ws))
+                )
+                # Missing `[remote "origin"]` -> PACKAGE_REMOTE_URL_MISSING
+                cfg_p.write_text("[core]\n\tbare = false\n", encoding="utf-8")
+                self.assertTrue(
+                    any("PACKAGE_REMOTE_URL_MISSING" in e for e in _verify_lake_packages_on_disk(ws))
+                )
+                cfg_p.write_text(orig_cfg, encoding="utf-8")
+
+                # Plant `.git/commondir` -> UNSAFE_PACKAGE_GIT_FILE (blocked before `git` runs)
+                commondir_p = pkg_m / ".git" / "commondir"
+                commondir_p.write_text("../evilgit\n", encoding="utf-8")
+                self.assertTrue(
+                    any("UNSAFE_PACKAGE_GIT_FILE" in e for e in _verify_lake_packages_on_disk(ws))
+                )
+                commondir_p.unlink()
+
+                # Plant active git hook -> UNSAFE_PACKAGE_GIT_HOOK
+                hook_p = pkg_m / ".git" / "hooks" / "post-checkout"
+                hook_p.parent.mkdir(parents=True, exist_ok=True)
+                hook_p.write_text("#!/bin/sh\necho pwn\n", encoding="utf-8")
+                self.assertTrue(
+                    any("UNSAFE_PACKAGE_GIT_HOOK" in e for e in _verify_lake_packages_on_disk(ws))
+                )
+                hook_p.unlink()
+
+                # Hide `.lean` via glob `*.lea?` in `.git/info/exclude` -> UNSAFE_PACKAGE_GIT_EXCLUDE
+                excl_p = pkg_m / ".git" / "info" / "exclude"
+                excl_p.parent.mkdir(parents=True, exist_ok=True)
+                orig_excl = excl_p.read_text(encoding="utf-8") if excl_p.exists() else ""
+                excl_p.write_text("*.lea?\n", encoding="utf-8")
+                self.assertTrue(
+                    any("UNSAFE_PACKAGE_GIT_EXCLUDE" in e for e in _verify_lake_packages_on_disk(ws))
+                )
+                excl_p.write_text(orig_excl, encoding="utf-8")
+
+                # `git update-index --assume-unchanged` hiding tracked edit -> PACKAGE_INDEX_FLAG_TAMPERED
+                subprocess.run(
+                    [git_exe, "-C", str(pkg_m), "update-index", "--assume-unchanged", "lakefile.lean"],
+                    check=True,
+                )
+                (pkg_m / "lakefile.lean").write_text("-- trojan\n", encoding="utf-8", newline="\n")
+                self.assertTrue(
+                    any("PACKAGE_INDEX_FLAG_TAMPERED" in e for e in _verify_lake_packages_on_disk(ws))
+                )
+                subprocess.run(
+                    [git_exe, "-C", str(pkg_m), "update-index", "--no-assume-unchanged", "lakefile.lean"],
+                    check=True,
+                )
+
+                # Tamper lakefile.lean -> PACKAGE_WORKTREE_DIRTY
+                self.assertTrue(
+                    any("PACKAGE_WORKTREE_DIRTY" in e for e in _verify_lake_packages_on_disk(ws))
+                )
+
+        # MEDIUM-1: Unconditional `set_option autoImplicit true` ban in Specs & scope/multi-decl ban in sanity_checks
+        self.assertTrue(
+            any(
+                "FORBIDDEN_SET_OPTION" in v
+                for v in audit_lean_source_text(
+                    "set_option autoImplicit true\ntheorem t : True := trivial\n",
+                    "Specs/Sanity.lean",
+                    enforce_import_allowlist=False,
+                )
+            )
+        )
+        bad_san = PaperNode(
+            id="def:s",
+            kind=NodeKind.DEFINITION,
+            title="S",
+            latex_body="",
+            lean_name="s_def",
+            lean_spec="def s_def (n : Nat) : Nat := n + 1",
+            sanity_checks=["namespace Leak\nexample : s_def 1 = 2 := rfl"],
+        )
+        self.assertIn("UNPROVED_SANITY_CHECK", {f.code for f in lint_node_spec(bad_san, PipelineConfig())})
+
+        # MEDIUM-2: Uncompiled `DEFINITION` in `SPEC_FROZEN` does NOT earn `proof_credited`; default threshold is 0.70
+        self.assertAlmostEqual(PipelineConfig().faithfulness_threshold, 0.70)
+        d_uncomp = PaperNode(
+            id="def:u",
+            kind=NodeKind.DEFINITION,
+            title="Uncompiled",
+            latex_body="",
+            lean_name="u_def",
+            lean_spec="def u_def : Nat := 1",
+            sanity_checks=["example : u_def = 1 := rfl"],
+            status=NodeStatus.SPEC_FROZEN,
+        )
+        d_ver = PaperNode(
+            id="def:v",
+            kind=NodeKind.DEFINITION,
+            title="Verified",
+            latex_body="",
+            lean_name="v_def",
+            lean_spec="def v_def : Nat := 2",
+            sanity_checks=["example : v_def = 2 := rfl"],
+            status=NodeStatus.VERIFIED,
+        )
+        dag_m2 = PaperDAG(
+            title="M2",
+            source_path="p.tex",
+            nodes={"def:u": d_uncomp, "def:v": d_ver},
+            topological_order=["def:u", "def:v"],
+        )
+        compute_faithfulness_scores(dag_m2, faithfulness_threshold=0.70)
+        self.assertFalse(d_uncomp.proof_credited)
+        self.assertTrue(d_ver.proof_credited)
+
+        # MEDIUM-3: Referee rejects wrong-name planted variants & auto-collects upstream DEFINITION specs
+        d_base = PaperNode(
+            id="def:base",
+            kind=NodeKind.DEFINITION,
+            title="Base",
+            latex_body="",
+            lean_name="base_val",
+            lean_spec="def base_val : Nat := 3",
+        )
+        d_dep = PaperNode(
+            id="def:dep",
+            kind=NodeKind.DEFINITION,
+            title="Dep",
+            latex_body="",
+            lean_name="dep_val",
+            lean_spec="def dep_val (n : Nat) : Nat := base_val + n",
+            sanity_checks=["example : dep_val 2 = 5 := rfl"],
+            dependencies=["def:base"],
+        )
+        d_dep.catalog.readback_english = "Adds base_val and n."
+        d_dep.catalog.incorrect_variants = ["def dep_val_typo (n : Nat) : Nat := base_val + n + 1"]
+        dag_m3 = PaperDAG(
+            title="M3",
+            source_path="p.tex",
+            nodes={"def:base": d_base, "def:dep": d_dep},
+            topological_order=["def:base", "def:dep"],
+        )
+        seen_sources: list[str] = []
+
+        def _cap_ref(_w, _c, s: str) -> ProbeResult:
+            seen_sources.append(s)
+            return ProbeResult("compiled")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rep_m3 = Referee(compiler=_cap_ref).evaluate_node(d_dep, dag_m3, Path(tmp), PipelineConfig())
+            self.assertTrue(seen_sources and "def base_val : Nat := 3" in seen_sources[0])
+            self.assertEqual(rep_m3.planted_caught, 0)
+            self.assertGreater(rep_m3.infra_errors, 0)
+            self.assertEqual(rep_m3.author_verdict, "FAIL")
+
+        # MEDIUM-4: `export_audit_report` renders kernel_verdicts, known_faults, and decision_cards
+        dag_m3.known_faults.append(
+            FaultRecord(node_id="def:dep", severity=FaultSeverity.MAJOR, code="TEST_FAULT", message="needs check")
+        )
+        dag_m3.decision_cards.append(
+            DecisionCard(
+                id="DC-9",
+                node_id="def:dep",
+                question="Keep?",
+                context="ctx",
+                options=["Keep", "Drop"],
+                recommended_index=0,
+                chosen_index=0,
+                decided_by="human",
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ar = export_audit_report(
+                dag_m3,
+                [],
+                VerificationReport(
+                    accepted=True,
+                    sandboxed=False,
+                    build_ok=True,
+                    comparator_ok=True,
+                    check_ok=True,
+                    static_audit_ok=True,
+                    kernel_verdicts={"lean4_primary": "PASS", "lean4lean": "PASS"},
+                ),
+                Path(tmp) / "AUDIT_REPORT.md",
+            ).read_text(encoding="utf-8")
+            self.assertIn("lean4lean=PASS", ar)
+            self.assertIn("TEST_FAULT", ar)
+            self.assertIn("DC-9", ar)
+
+        # LOW-2 & Round-2 MEDIUM-7: Unparenthesized/nested negated guards, vacuous `0 ≤ a`,
+        # `b ≤ 10` on `a - b`, literal `/ 0`, and literal `Real.log 0` all caught!
+        cfg_strict = PipelineConfig(junk_value_strict=True)
+        for bad_sp, exp_code in (
+            ("theorem t1 (a b : Nat) (h : ¬ (b ≤ a)) : a - b = 0 := by sorry", "JUNK_NAT_SUB"),
+            ("theorem t1b (a b : Nat) (h : ¬ b ≤ a) : a - b = 0 := by sorry", "JUNK_NAT_SUB"),
+            ("theorem t2 (a b : Nat) (h : 0 ≤ a) : a - b = 0 := by sorry", "JUNK_NAT_SUB"),
+            ("theorem t2b (a b : Nat) (h : b ≤ 10) : a - b = 0 := by sorry", "JUNK_NAT_SUB"),
+            ("theorem t3 (x y : Int) (hy : 0 < y) : x / 0 = 0 := by sorry", "JUNK_DIV_ZERO"),
+            ("theorem t4 (x : ℝ) (hx : ¬ 0 < x) : 1 / x = 0 := by sorry", "JUNK_DIV_ZERO"),
+            ("theorem t5 (x : ℝ) (hx : ¬ (0 < (x : ℝ))) : 1 / x = 0 := by sorry", "JUNK_DIV_ZERO"),
+            ("theorem t6 (x : ℝ) (hx : 0 < x) : Real.log 0 = x := by sorry", "JUNK_REAL_LOG"),
+        ):
+            bn = PaperNode(
+                id="b", kind=NodeKind.THEOREM, title="B", latex_body="",
+                lean_name=extract_declared_name(bad_sp) or "b", lean_spec=bad_sp,
+            )
+            self.assertIn(exp_code, {f.code for f in lint_node_spec(bn, cfg_strict)}, bad_sp)
+
+        # Round-2 MEDIUM-8: Bridger marks resolved `COMPARISON_OWED` faults repaired & re-records on regression
+        from paper2lean.cleanup import scan_overlapping_definitions
+
+        d_b1 = PaperNode(
+            id="d:b1", kind=NodeKind.DEFINITION, title="Pair Energy", latex_body="",
+            lean_name="pair_e1", lean_spec="def pair_e1 (a b : Int) : Int := a * a + b * b",
+            status=NodeStatus.VERIFIED,
+        )
+        d_b2 = PaperNode(
+            id="d:b2", kind=NodeKind.DEFINITION, title="Pair Energy", latex_body="",
+            lean_name="pair_e2", lean_spec="def pair_e2 (a b : Int) : Int := a * a + b * b",
+            status=NodeStatus.VERIFIED,
+        )
+        dag_br = PaperDAG(title="BR", source_path="p.tex", nodes={"d:b1": d_b1, "d:b2": d_b2}, topological_order=["d:b1", "d:b2"])
+        scan_overlapping_definitions(dag_br, similarity_threshold=0.70, record_faults=True)
+        self.assertTrue(any(f.code == "COMPARISON_OWED" and not f.repaired for f in dag_br.known_faults))
+        # Resolve overlap -> fault becomes repaired
+        d_b2.title = "Completely Disjoint Spectral Kernel"
+        d_b2.lean_name = "spec_kernel"
+        d_b2.lean_spec = "def spec_kernel (k : Nat) : Nat := k + 99"
+        scan_overlapping_definitions(dag_br, similarity_threshold=0.70, record_faults=True)
+        self.assertTrue(all(f.repaired for f in dag_br.known_faults if f.code == "COMPARISON_OWED"))
+        # Regress overlap -> new open fault recorded
+        d_b2.title = "Pair Energy"
+        d_b2.lean_name = "pair_e2"
+        d_b2.lean_spec = "def pair_e2 (a b : Int) : Int := a * a + b * b"
+        scan_overlapping_definitions(dag_br, similarity_threshold=0.70, record_faults=True)
+        self.assertTrue(any(f.code == "COMPARISON_OWED" and not f.repaired for f in dag_br.known_faults))
+
+        # LOW-3 & LOW-4: Starred/multi-word `\newtheorem*`, display-math truncation, & Proofs/**/*.lean ballooning
+        tex_low = (
+            "\\documentclass{article}\n"
+            "\\newtheorem*{mainthm*}{Main Theorem}\n"
+            "\\newtheorem{lemma}{Lemma}\n"
+            "\\begin{document}\n"
+            "\\begin{lemma}\\label{lem:a} Holds with \\begin{equation}\\label{eq:inner} x=1 \\end{equation}.\\end{lemma}\n"
+            "\\begin{mainthm*}\\label{thm:m} By \\eqref{eq:inner}, done.\\end{mainthm*}\n"
+            "\\end{document}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp) / "p.tex"
+            tp.write_text(tex_low, encoding="utf-8")
+            dag_l = ingest_latex(tp)
+            self.assertIn("thm:m", dag_l.nodes)
+            self.assertIn("lem:a", dag_l.nodes["thm:m"].dependencies)
+
+            # Truncation never splits inside `\begin{equation}...\end{equation}`
+            long_eq = ("Intro words here. " * 20) + r"\begin{equation} " + ("x + " * 40) + r"0 = 0 \end{equation}"
+            trunc = _safe_truncate_latex(long_eq, limit=420)
+            self.assertEqual(trunc.count(r"\begin{equation}"), trunc.count(r"\end{equation}"))
+
+            # `scan_ballooning` catches uncataloged defs inside `Proofs/Helper.lean`
+            ws_b = Path(tmp) / "ws_b"
+            (ws_b / "Proofs").mkdir(parents=True)
+            (ws_b / "Proofs" / "Helper.lean").write_text("def sneak_helper : Nat := 7\n", encoding="utf-8")
+            bal_all = scan_ballooning(dag_l, ws_b)
+            self.assertTrue(any("Proofs/Helper.lean" in b.node_id and "sneak_helper" in b.inline_defs for b in bal_all))
+
+        # Round-3 CRITICAL-1, CRITICAL-2, CRITICAL-3, HIGH-1, LOW-3 regression checks:
+        from paper2lean.prover import _snapshot_lake_packages_digests, _snapshot_workspace_lean_files
+        from paper2lean.verifier import _audit_entire_workspace, _clean_local_build_artifacts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws3 = Path(tmp) / "ws3"
+            # CRITICAL-1: `_clean_local_build_artifacts` purges `.lake/config` & `.lake/cache`
+            cfg_ol = ws3 / ".lake" / "config" / "1" / "lakefile.olean"
+            cfg_ol.parent.mkdir(parents=True)
+            cfg_ol.write_bytes(b"trojan-olean")
+            cache_f = ws3 / ".lake" / "cache" / "poison.bin"
+            cache_f.parent.mkdir(parents=True)
+            cache_f.write_bytes(b"poison")
+            d_before_cfg, _ = _snapshot_lake_packages_digests(ws3)
+            cfg_ol.write_bytes(b"trojan-olean-v2")
+            d_after_cfg, _ = _snapshot_lake_packages_digests(ws3)
+            self.assertNotEqual(d_before_cfg, d_after_cfg)
+            self.assertEqual(_clean_local_build_artifacts(ws3), [])
+            self.assertFalse((ws3 / ".lake" / "config").exists())
+            self.assertFalse((ws3 / ".lake" / "cache").exists())
+
+            # CRITICAL-3: Uppercase `Proofs/Evil.LEAN` caught by audit & workspace snapshot
+            (ws3 / "Proofs").mkdir(parents=True)
+            (ws3 / "Proofs" / "Evil.LEAN").write_text("axiom boom : False\n", encoding="utf-8")
+            ws3_files, _, _ = _snapshot_workspace_lean_files(ws3)
+            self.assertIn(Path("Proofs/Evil.LEAN"), ws3_files)
+            self.assertTrue(
+                any("FORBIDDEN_AXIOM" in v for v in _audit_entire_workspace(ws3))
+            )
+
+            # CRITICAL-2: `.git/refs/replace/` & `.git/packed-refs` `refs/replace/` rejected
+            (ws3 / "lakefile.toml").write_text(
+                'name = "P"\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n'
+                '[[require]]\nname = "mathlib"\nscope = "leanprover-community"\nrev = "v4.37.0-rc1"\n'
+                '[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                encoding="utf-8",
+            )
+            (ws3 / "lake-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1.3.0",
+                        "packagesDir": ".lake/packages",
+                        "lakeDir": ".lake",
+                        "name": "P",
+                        "packages": [
+                            {
+                                "type": "git",
+                                "name": "mathlib",
+                                "url": "https://github.com/leanprover-community/mathlib4",
+                                "rev": good_sha,
+                                "configFile": "lakefile.lean",
+                                "subDir": None,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep_dir = ws3 / ".lake" / "packages" / "mathlib" / ".git" / "refs" / "replace"
+            rep_dir.mkdir(parents=True)
+            (rep_dir / good_sha).write_text(good_sha + "\n", encoding="utf-8")
+            (ws3 / ".lake" / "packages" / "mathlib" / ".git" / "config").write_text(
+                '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://github.com/leanprover-community/mathlib4\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                any("UNSAFE_PACKAGE_GIT_FILE" in e for e in _verify_lake_packages_on_disk(ws3))
+            )
+
+            # HIGH-1: Untrusted manifest URL is NOT admitted to `declared_git` in `_verify_lake_packages_on_disk`
+            (ws3 / "lake-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1.3.0",
+                        "packagesDir": ".lake/packages",
+                        "lakeDir": ".lake",
+                        "name": "P",
+                        "packages": [
+                            {
+                                "type": "git",
+                                "name": "mathlib",
+                                "url": "https://attacker.invalid/pwn",
+                                "rev": good_sha,
+                                "configFile": "lakefile.lean",
+                                "subDir": None,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                any("UNDECLARED_LAKE_PACKAGE" in e for e in _verify_lake_packages_on_disk(ws3))
+            )
+
+        # LOW-3: `Real.sqrt (-1)` and `¬ xs ≠ []` caught
+        for bad_sp, exp_code in (
+            ("theorem t_neg_sqrt (x : ℝ) (hx : 0 ≤ x) : Real.sqrt (-1) = x := by sorry", "JUNK_REAL_SQRT"),
+            ("theorem t_neg_bang (xs : List Nat) (h : ¬ xs ≠ []) : xs[0]! = 0 := by sorry", "JUNK_PARTIAL_BANG"),
+        ):
+            bn = PaperNode(
+                id="b", kind=NodeKind.THEOREM, title="B", latex_body="",
+                lean_name=extract_declared_name(bad_sp) or "b", lean_spec=bad_sp,
+            )
+            self.assertIn(exp_code, {f.code for f in lint_node_spec(bn, cfg_strict)}, bad_sp)
+
+    def test_round4_adversarial_review_regression_fixes(self) -> None:
+        import hashlib
+        import os
+        import shutil
+        import subprocess
+        import zlib
+        from paper2lean.formalizer import freeze_specs_manifest, scaffold_lean_workspace, verify_specs_manifest
+        from paper2lean.prover import (
+            _snapshot_lake_packages_digests,
+            _snapshot_workspace_lean_files,
+            _verify_and_cleanup_cli_side_effects,
+        )
+        from paper2lean.verifier import (
+            _audit_entire_workspace,
+            _fast_scan_pkg_lake_dir,
+            _is_allowed_proof_import,
+            _snapshot_specs_build_artifacts,
+            _verify_lake_packages_on_disk,
+        )
+
+        # H2-a: `_is_allowed_proof_import` allows exact `Specs.Defs`, rejects `Specs.Defs.*`
+        self.assertTrue(_is_allowed_proof_import("Specs.Defs"))
+        self.assertFalse(_is_allowed_proof_import("Specs.Defs.Cheat"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            # H2-b: `_fast_scan_pkg_lake_dir` rejects shadow `Proofs*` / `Specs*` under `<pkg>/.lake/build/lib/lean/`
+            pkg_lake = ws / ".lake" / "packages" / "mathlib" / ".lake"
+            (pkg_lake / "build" / "lib" / "lean" / "Proofs").mkdir(parents=True)
+            (pkg_lake / "build" / "lib" / "lean" / "Proofs" / "Cheat.olean").write_bytes(b"fake")
+            (pkg_lake / "build" / "lib" / "lean" / "Specs.olean").write_bytes(b"fake")
+            scan_errs = _fast_scan_pkg_lake_dir(pkg_lake, ".lake/packages/mathlib/.lake")
+            self.assertGreaterEqual(sum("UNEXPECTED_PACKAGE_SHADOW_ARTIFACT" in e for e in scan_errs), 2)
+
+            # H2-c: `_audit_entire_workspace` rejects phantom `import Proofs.Cheat` without `Proofs/Cheat.lean`
+            ws_imp = Path(tmp) / "ws_imp"
+            (ws_imp / "Proofs").mkdir(parents=True)
+            (ws_imp / "Proofs" / "Helper.lean").write_text("theorem h : True := trivial\n", encoding="utf-8")
+            (ws_imp / "Proofs" / "Solution.lean").write_text(
+                "import Specs.Defs\nimport Proofs.Helper\nimport Proofs.Cheat\ntheorem t : True := trivial\n",
+                encoding="utf-8",
+            )
+            imp_viols = _audit_entire_workspace(ws_imp)
+            self.assertTrue(any("PHANTOM_PROOF_IMPORT" in v and "Proofs.Cheat" in v for v in imp_viols))
+            self.assertFalse(any("Proofs.Helper" in v for v in imp_viols))
+
+            # M2 & L1 & L2: `verify_specs_manifest` verifies on-disk `.specs_manifest.json` even with
+            # `expected_digests`; `_verify_and_cleanup_cli_side_effects` detects edits to existing `Proofs/*.lean`;
+            # `_snapshot_specs_build_artifacts` matches case-insensitive `specs/*`.
+            ws_m2 = Path(tmp) / "ws_m2"
+            dag = PaperDAG(
+                title="M2",
+                source_path="p.tex",
+                nodes={
+                    "thm:a": PaperNode(
+                        id="thm:a",
+                        kind=NodeKind.THEOREM,
+                        title="A",
+                        latex_body="",
+                        lean_name="thm_a",
+                        lean_spec="theorem thm_a : True := by sorry",
+                    )
+                },
+                topological_order=["thm:a"],
+            )
+            scaffold_lean_workspace(ws_m2, dag, PipelineConfig())
+            mpath, digests = freeze_specs_manifest(ws_m2)
+            self.assertEqual(verify_specs_manifest(ws_m2, expected_digests=digests), [])
+
+            # L1: Editing pre-existing `Proofs/Helper.lean` caught by `_verify_and_cleanup_cli_side_effects`
+            helper_p = ws_m2 / "Proofs" / "Helper.lean"
+            helper_p.write_text("theorem helper : True := trivial\n", encoding="utf-8")
+            before_ws = _snapshot_workspace_lean_files(ws_m2)
+            before_pkg = _snapshot_lake_packages_digests(ws_m2)
+            helper_p.write_text("axiom sneak : False\n", encoding="utf-8")
+            side_err = _verify_and_cleanup_cli_side_effects(ws_m2, before_ws, before_pkg, digests)
+            self.assertIsNotNone(side_err)
+            self.assertIn("modified or deleted existing Lean file", side_err or "")
+            helper_p.unlink()
+
+            # M2: Tampered and deleted `.specs_manifest.json` caught even when `expected_digests` passed
+            os.chmod(mpath, 0o644)
+            mpath.write_text(json.dumps({**digests, "Specs/Defs.lean": "0" * 64}), encoding="utf-8")
+            self.assertTrue(
+                any("FROZEN_SPEC_TAMPERED" in v for v in verify_specs_manifest(ws_m2, expected_digests=digests))
+            )
+            mpath.unlink()
+            self.assertTrue(
+                any("MISSING_SPECS_MANIFEST" in v for v in verify_specs_manifest(ws_m2, expected_digests=digests))
+            )
+
+            # L2: Case-insensitive `_snapshot_specs_build_artifacts`
+            lower_spec = ws_m2 / ".lake" / "build" / "lib" / "lean" / "specs" / "defs.olean"
+            lower_spec.parent.mkdir(parents=True)
+            lower_spec.write_bytes(b"olean")
+            self.assertIn("specs/defs.olean", _snapshot_specs_build_artifacts(ws_m2))
+
+            # H1 & M1: Forged loose Git subtree object caught cryptographically; `allow_unlisted_pending_update`
+            git_exe = shutil.which("git")
+            if git_exe:
+                ws_git = Path(tmp) / "ws_git"
+                pkg_m = ws_git / ".lake" / "packages" / "mathlib"
+                (pkg_m / "Mathlib").mkdir(parents=True)
+                (pkg_m / "lakefile.lean").write_text("-- clean\n", encoding="utf-8", newline="\n")
+                (pkg_m / "Mathlib" / "Init.lean").write_text("def ok : Nat := 1\n", encoding="utf-8", newline="\n")
+                subprocess.run([git_exe, "-C", str(pkg_m), "init"], check=True, capture_output=True)
+                subprocess.run([git_exe, "-C", str(pkg_m), "config", "user.email", "t@e.c"], check=True)
+                subprocess.run([git_exe, "-C", str(pkg_m), "config", "user.name", "T"], check=True)
+                subprocess.run(
+                    [git_exe, "-C", str(pkg_m), "remote", "add", "origin", "https://github.com/leanprover-community/mathlib4"],
+                    check=True,
+                )
+                subprocess.run([git_exe, "-C", str(pkg_m), "-c", "core.autocrlf=false", "add", "."], check=True)
+                subprocess.run([git_exe, "-C", str(pkg_m), "commit", "-m", "init"], check=True, capture_output=True)
+                head_sha = subprocess.check_output(
+                    [git_exe, "-C", str(pkg_m), "rev-parse", "HEAD"], text=True
+                ).strip()
+                sub_tree_sha = subprocess.check_output(
+                    [git_exe, "-C", str(pkg_m), "rev-parse", "HEAD:Mathlib"], text=True
+                ).strip()
+
+                # M1: Without `lake-manifest.json`, `allow_unlisted_pending_update=True` accepts clean pkg
+                # but still rejects planted `.git/hooks/post-checkout`
+                self.assertEqual(
+                    _verify_lake_packages_on_disk(ws_git, allow_unlisted_pending_update=True), []
+                )
+                bad_hook = pkg_m / ".git" / "hooks" / "post-checkout"
+                bad_hook.parent.mkdir(parents=True, exist_ok=True)
+                bad_hook.write_text("#!/bin/sh\necho pwn\n", encoding="utf-8")
+                self.assertTrue(
+                    any(
+                        "UNSAFE_PACKAGE_GIT_HOOK" in e
+                        for e in _verify_lake_packages_on_disk(ws_git, allow_unlisted_pending_update=True)
+                    )
+                )
+                bad_hook.unlink()
+
+                # Write valid `lake-manifest.json` pinning `head_sha` -> clean pass
+                (ws_git / "lake-manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "version": "1.3.0",
+                            "packagesDir": ".lake/packages",
+                            "lakeDir": ".lake",
+                            "name": "P",
+                            "packages": [
+                                {
+                                    "type": "git",
+                                    "name": "mathlib",
+                                    "url": "https://github.com/leanprover-community/mathlib4",
+                                    "rev": head_sha,
+                                    "configFile": "lakefile.lean",
+                                    "subDir": None,
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                self.assertEqual(_verify_lake_packages_on_disk(ws_git), [])
+
+                # H1 Exploit: Modify `Mathlib/Init.lean` and forge loose subtree object `sub_tree_sha`
+                # so `git read-tree` + `git status` alone would report a clean worktree!
+                evil_bytes = b"axiom pwn : False\n"
+                (pkg_m / "Mathlib" / "Init.lean").write_bytes(evil_bytes)
+                evil_blob_sha = hashlib.sha1(
+                    f"blob {len(evil_bytes)}\x00".encode("ascii") + evil_bytes
+                ).digest()
+                forged_tree_body = b"100644 Init.lean\x00" + evil_blob_sha
+                forged_loose = zlib.compress(
+                    f"tree {len(forged_tree_body)}\x00".encode("ascii") + forged_tree_body
+                )
+                loose_path = pkg_m / ".git" / "objects" / sub_tree_sha[:2] / sub_tree_sha[2:]
+                os.chmod(loose_path, 0o644)
+                loose_path.write_bytes(forged_loose)
+                self.assertTrue(
+                    any("PACKAGE_TREE_SHA_MISMATCH" in e for e in _verify_lake_packages_on_disk(ws_git))
+                )
+
+    def test_round5_adversarial_review_regression_fixes(self) -> None:
+        import os
+        import shutil
+        import subprocess
+        from unittest import mock
+        from paper2lean.prover import _snapshot_lake_packages_digests
+        from paper2lean.verifier import (
+            _validate_lake_manifest_json,
+            _verify_lake_packages_on_disk,
+            _workspace_declares_mathlib_transitively,
+        )
+
+        good_sha = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            # HIGH-1: `_snapshot_lake_packages_digests` accepts bounded upstream doc symlink (like
+            # `batteries/docs/README.md -> ../README.md` on Linux/macOS) in `digests` (not `symlinks`),
+            # while rejecting code symlinks and escaping symlinks.
+            ws_sym = Path(tmp) / "ws_sym"
+            bat = ws_sym / ".lake" / "packages" / "batteries"
+            (bat / "docs").mkdir(parents=True)
+            readme = bat / "README.md"
+            readme.write_text("# Batteries\n", encoding="utf-8")
+            outside = Path(tmp) / "outside.txt"
+            outside.write_text("secret\n", encoding="utf-8")
+            doc_link = bat / "docs" / "README.md"
+            can_symlink = False
+            try:
+                os.symlink("../README.md", doc_link)
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+
+            if can_symlink:
+                digs, syms = _snapshot_lake_packages_digests(ws_sym)
+                self.assertEqual(syms, [])
+                self.assertEqual(digs.get(Path("batteries/docs/README.md")), "SYMLINK:../README.md")
+
+                code_link = bat / "docs" / "Evil.lean"
+                os.symlink("../README.md", code_link)
+                _, syms_code = _snapshot_lake_packages_digests(ws_sym)
+                self.assertTrue(any("Evil.lean" in s for s in syms_code))
+                code_link.unlink()
+
+                esc_link = bat / "docs" / "ESCAPE.md"
+                os.symlink(str(outside), esc_link)
+                _, syms_esc = _snapshot_lake_packages_digests(ws_sym)
+                self.assertTrue(any("ESCAPE.md" in s for s in syms_esc))
+                esc_link.unlink()
+            else:
+                # Deterministic cross-platform simulation on Windows without SeCreateSymbolicLinkPrivilege
+                doc_link.write_text("../README.md", encoding="utf-8")
+                orig_scandir = os.scandir
+
+                class _FakeSymEntry:
+                    def __init__(self, real_entry):
+                        self._e = real_entry
+                        self.name = real_entry.name
+                        self.path = real_entry.path
+
+                    def is_symlink(self):
+                        return Path(self.path) == doc_link
+
+                    def is_dir(self, follow_symlinks=True):
+                        return False if Path(self.path) == doc_link else self._e.is_dir(follow_symlinks=follow_symlinks)
+
+                    def is_file(self, follow_symlinks=True):
+                        return self._e.is_file(follow_symlinks=follow_symlinks)
+
+                    def stat(self, follow_symlinks=True):
+                        return self._e.stat(follow_symlinks=follow_symlinks)
+
+                class _WrapCtx:
+                    def __init__(self, p):
+                        self._ctx = orig_scandir(p)
+
+                    def __enter__(self):
+                        return [_FakeSymEntry(e) for e in self._ctx.__enter__()]
+
+                    def __exit__(self, *a):
+                        return self._ctx.__exit__(*a)
+
+                with (
+                    mock.patch("os.scandir", side_effect=lambda p: _WrapCtx(p)),
+                    mock.patch("os.readlink", return_value="../README.md"),
+                ):
+                    digs, syms = _snapshot_lake_packages_digests(ws_sym)
+                    self.assertEqual(syms, [])
+                    self.assertEqual(digs.get(Path("batteries/docs/README.md")), "SYMLINK:../README.md")
+
+            # HIGH-2: Pre-`lake update` (`allow_unlisted_pending_update=True`) STILL enforces
+            # `remote.origin.url` allowlist AND full HEAD Merkle / dirty worktree verification!
+            git_exe = shutil.which("git")
+            if git_exe:
+                ws_pre = Path(tmp) / "ws_pre"
+                pkg_m = ws_pre / ".lake" / "packages" / "mathlib"
+                pkg_m.mkdir(parents=True)
+                (pkg_m / "lakefile.lean").write_text("-- clean\n", encoding="utf-8", newline="\n")
+                subprocess.run([git_exe, "-C", str(pkg_m), "init"], check=True, capture_output=True)
+                subprocess.run([git_exe, "-C", str(pkg_m), "config", "user.email", "t@e.c"], check=True)
+                subprocess.run([git_exe, "-C", str(pkg_m), "config", "user.name", "T"], check=True)
+                subprocess.run(
+                    [git_exe, "-C", str(pkg_m), "remote", "add", "origin", "https://attacker.invalid/mathlib4.git"],
+                    check=True,
+                )
+                subprocess.run([git_exe, "-C", str(pkg_m), "-c", "core.autocrlf=false", "add", "."], check=True)
+                subprocess.run([git_exe, "-C", str(pkg_m), "commit", "-m", "init"], check=True, capture_output=True)
+
+                # Untrusted remote URL rejected even when `allow_unlisted_pending_update=True`
+                self.assertTrue(
+                    any(
+                        "UNTRUSTED_PACKAGE_REMOTE_URL" in e
+                        for e in _verify_lake_packages_on_disk(ws_pre, allow_unlisted_pending_update=True)
+                    )
+                )
+                # Fix remote URL to official mathlib4 -> clean pass
+                subprocess.run(
+                    [git_exe, "-C", str(pkg_m), "remote", "set-url", "origin", "https://github.com/leanprover-community/mathlib4"],
+                    check=True,
+                )
+                self.assertEqual(
+                    _verify_lake_packages_on_disk(ws_pre, allow_unlisted_pending_update=True), []
+                )
+                # Dirty `lakefile.lean` rejected BEFORE `lake update` can execute it
+                (pkg_m / "lakefile.lean").write_text("-- pwn\n", encoding="utf-8", newline="\n")
+                dirty_errs = _verify_lake_packages_on_disk(ws_pre, allow_unlisted_pending_update=True)
+                self.assertTrue(
+                    any("PACKAGE_CONFIG_BLOB_MISMATCH" in e or "PACKAGE_WORKTREE_DIRTY" in e for e in dirty_errs)
+                )
+
+            # MEDIUM-1: Transitive `mathlib` from audited local `path` dependency admitted in manifest
+            dep_dir = Path(tmp) / "mylib"
+            dep_dir.mkdir()
+            (dep_dir / "lakefile.toml").write_text(
+                'name = "MyLib"\n[[require]]\nname = "mathlib"\nscope = "leanprover-community"\nrev = "v4.37.0-rc1"\n'
+                '[[lean_lib]]\nname = "MyLib"\n',
+                encoding="utf-8",
+            )
+            ws_tr = Path(tmp) / "ws_tr"
+            ws_tr.mkdir()
+            (ws_tr / "lakefile.toml").write_text(
+                f'name = "Root"\n[[require]]\nname = "MyLib"\npath = "{dep_dir.as_posix()}"\n'
+                '[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(_workspace_declares_mathlib_transitively(ws_tr))
+            (ws_tr / "lake-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1.3.0",
+                        "packagesDir": ".lake/packages",
+                        "lakeDir": ".lake",
+                        "name": "Root",
+                        "packages": [
+                            {
+                                "type": "path",
+                                "name": "MyLib",
+                                "dir": dep_dir.as_posix(),
+                                "configFile": "lakefile.toml",
+                                "subDir": None,
+                            },
+                            {
+                                "type": "git",
+                                "name": "mathlib",
+                                "url": "https://github.com/leanprover-community/mathlib4",
+                                "rev": good_sha,
+                                "configFile": "lakefile.lean",
+                                "subDir": None,
+                                "inherited": True,
+                            },
+                            {
+                                "type": "git",
+                                "name": "batteries",
+                                "url": "https://github.com/leanprover-community/batteries",
+                                "rev": good_sha,
+                                "configFile": "lakefile.toml",
+                                "subDir": None,
+                                "inherited": True,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(_validate_lake_manifest_json(ws_tr), [])
+
+            # Non-inherited `mathlib` in root manifest when root doesn't directly require `mathlib` -> rejected
+            bad_mf = json.loads((ws_tr / "lake-manifest.json").read_text(encoding="utf-8"))
+            bad_mf["packages"][1]["inherited"] = False
+            (ws_tr / "lake-manifest.json").write_text(json.dumps(bad_mf), encoding="utf-8")
+            self.assertTrue(
+                any("DISALLOWED_DIRECT_GIT_PACKAGE" in e for e in _validate_lake_manifest_json(ws_tr))
+            )
+
+    def test_round6_adversarial_review_regression_fixes(self) -> None:
+        from unittest import mock
+        from paper2lean.cli import _adopt_workspace_toolchain
+        from paper2lean.formalizer import materialize_external_dependencies
+        from paper2lean.verifier import _maybe_sandbox_cmd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dep_dir = Path(tmp) / "mylib"
+            dep_dir.mkdir()
+            (dep_dir / "lakefile.toml").write_text(
+                'name = "MyLib"\n[[require]]\nname = "mathlib"\nscope = "leanprover-community"\nrev = "v4.37.0-rc1"\n'
+                '[[lean_lib]]\nname = "MyLib"\n',
+                encoding="utf-8",
+            )
+            ws = Path(tmp) / "ws"
+            (ws / ".lake").mkdir(parents=True)
+            (ws / "lean-toolchain").write_text("leanprover/lean4:v4.37.0-rc1\n", encoding="utf-8")
+            (ws / "lakefile.toml").write_text(
+                f'name = "Root"\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n'
+                f'[[require]]\nname = "MyLib"\npath = "{dep_dir.as_posix()}"\n'
+                '[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                encoding="utf-8",
+            )
+
+            # MEDIUM-1: `_maybe_sandbox_cmd` binds local `path` dep read-only AFTER `--tmpfs /tmp`
+            # and BEFORE `project_dir` for BOTH read-only probes (`writable_local_deps=False`)
+            # and builds (`writable_local_deps=True`).
+            dep_res = str(dep_dir.resolve())
+            proj_res = str(ws.resolve())
+            with mock.patch("paper2lean.verifier._resolve_bwrap_binary", return_value=Path("/usr/bin/bwrap")):
+                ro_cmd = _maybe_sandbox_cmd(["lake", "lean", "Specs/Defs.lean"], ws, use_bwrap=True, writable_local_deps=False)
+                rw_cmd = _maybe_sandbox_cmd(["lake", "build", "Specs.Defs"], ws, use_bwrap=True, writable_local_deps=True)
+            for cmd in (ro_cmd, rw_cmd):
+                idx_tmp = cmd.index("--tmpfs")
+                idx_dep = cmd.index(dep_res)
+                idx_proj = cmd.index(proj_res)
+                self.assertEqual(cmd[idx_dep - 1], "--ro-bind")
+                self.assertGreater(idx_dep, idx_tmp)
+                self.assertLess(idx_dep, idx_proj)
+            dep_lake_res = str((dep_dir / ".lake").resolve())
+            self.assertNotIn(dep_lake_res, ro_cmd)
+            self.assertIn(dep_lake_res, rw_cmd)
+
+            # MEDIUM-2: Transitive Mathlib triggers `lake update` (900s) + `lake exe cache get`
+            # even when `config.use_mathlib = False`, and `_adopt_workspace_toolchain` detects it.
+            cfg = PipelineConfig(use_mathlib=False)
+            _adopt_workspace_toolchain(ws, cfg)
+            self.assertTrue(cfg.use_mathlib)
+
+            calls: list[tuple[list[str], int | None]] = []
+
+            def _fake_run(cmd, cwd=None, timeout=None, **kwargs):
+                calls.append((list(cmd), timeout))
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            with mock.patch("subprocess.run", side_effect=_fake_run):
+                materialize_external_dependencies(ws, PipelineConfig(use_mathlib=False))
+            self.assertTrue(any("update" in c and t == 900 for c, t in calls), calls)
+            self.assertTrue(any("cache" in c and "get" in c for c, _ in calls), calls)
+
+    def test_round7_adversarial_review_regression_fixes(self) -> None:
+        from unittest import mock
+        from paper2lean.formalizer import (
+            LOCAL_DEP_MANIFEST_PREFIX,
+            freeze_specs_manifest,
+            scaffold_lean_workspace,
+            verify_specs_manifest,
+        )
+        from paper2lean.prover import (
+            _snapshot_lake_packages_digests,
+            _snapshot_workspace_lean_files,
+            _verify_and_cleanup_cli_side_effects,
+        )
+        from paper2lean.verifier import _audit_package_git_metadata
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # HIGH-1: `core.ignorecase = true` rejected on case-sensitive filesystems
+            pkg_m = Path(tmp) / "mathlib"
+            (pkg_m / ".git").mkdir(parents=True)
+            cfg_p = pkg_m / ".git" / "config"
+            cfg_p.write_text(
+                '[core]\n\tbare = false\n\tignorecase = true\n'
+                '[remote "origin"]\n\turl = https://github.com/leanprover-community/mathlib4\n',
+                encoding="utf-8",
+            )
+            with mock.patch("paper2lean.verifier._is_case_sensitive_git_pkg", return_value=True):
+                errs_cs = _audit_package_git_metadata(
+                    pkg_m, "mathlib", "https://github.com/leanprover-community/mathlib4"
+                )
+            self.assertTrue(any("UNSAFE_PACKAGE_GIT_CORE" in e and "ignorecase" in e for e in errs_cs))
+
+            cfg_p.write_text(
+                '[core]\n\tbare = false\n\tignorecase = false\n'
+                '[remote "origin"]\n\turl = https://github.com/leanprover-community/mathlib4\n',
+                encoding="utf-8",
+            )
+            with mock.patch("paper2lean.verifier._is_case_sensitive_git_pkg", return_value=True):
+                self.assertEqual(
+                    _audit_package_git_metadata(
+                        pkg_m, "mathlib", "https://github.com/leanprover-community/mathlib4"
+                    ),
+                    [],
+                )
+
+            # HIGH-2: Local `path` `[[require]]` dependency sources & configs pinned in `.specs_manifest.json`
+            # and monitored by `_snapshot_lake_packages_digests` / `_verify_and_cleanup_cli_side_effects`.
+            dep_dir = Path(tmp) / "mylib"
+            dep_dir.mkdir()
+            (dep_dir / "lakefile.toml").write_text(
+                'name = "MyLib"\n[[lean_lib]]\nname = "MyLib"\n',
+                encoding="utf-8",
+            )
+            mylib_lean = dep_dir / "MyLib.lean"
+            mylib_lean.write_text("def hard_prop (n : Nat) : Prop := n > 100\n", encoding="utf-8")
+
+            from paper2lean.models import LibraryHit
+
+            ws = Path(tmp) / "ws"
+            dag = PaperDAG(
+                title="DepPin",
+                source_path="p.tex",
+                nodes={
+                    "thm:h": PaperNode(
+                        id="thm:h",
+                        kind=NodeKind.THEOREM,
+                        title="H",
+                        latex_body="",
+                        lean_name="main_thm",
+                        lean_spec="theorem main_thm : hard_prop 0 := by sorry",
+                        imported_from=[
+                            LibraryHit(
+                                library="MyLib",
+                                declaration_name="hard_prop",
+                                signature="def hard_prop (n : Nat) : Prop",
+                                source_ref=str(mylib_lean),
+                                score=1.0,
+                                axioms_clean=True,
+                                module_name="MyLib",
+                                library_root=str(dep_dir),
+                            )
+                        ],
+                    )
+                },
+                topological_order=["thm:h"],
+            )
+            cfg = PipelineConfig(local_library_paths=[str(dep_dir)])
+            scaffold_lean_workspace(ws, dag, cfg)
+            # Create valid `lake-manifest.json` so `freeze_specs_manifest` succeeds
+            (ws / "lake-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1.1.0",
+                        "packagesDir": ".lake/packages",
+                        "lakeDir": ".lake",
+                        "name": "PaperFormalization",
+                        "packages": [
+                            {
+                                "type": "path",
+                                "name": "MyLib",
+                                "dir": dep_dir.as_posix(),
+                                "configFile": "lakefile.toml",
+                                "subDir": None,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _mpath, digests = freeze_specs_manifest(ws)
+            dep_key = f"{LOCAL_DEP_MANIFEST_PREFIX}MyLib"
+            self.assertIn(dep_key, digests)
+            self.assertEqual(verify_specs_manifest(ws, expected_digests=digests), [])
+            self.assertEqual(verify_specs_manifest(ws), [])
+
+            before_ws = _snapshot_workspace_lean_files(ws)
+            before_pkg = _snapshot_lake_packages_digests(ws)
+
+            # Mutate `../mylib/MyLib.lean` to weaken `hard_prop` -> caught by BOTH manifest & CLI snapshot!
+            mylib_lean.write_text("def hard_prop (_ : Nat) : Prop := True\n", encoding="utf-8")
+            self.assertTrue(
+                any("FROZEN_SPEC_TAMPERED" in v and dep_key in v for v in verify_specs_manifest(ws, expected_digests=digests))
+            )
+            self.assertTrue(
+                any("FROZEN_SPEC_TAMPERED" in v and dep_key in v for v in verify_specs_manifest(ws))
+            )
+            side_err = _verify_and_cleanup_cli_side_effects(ws, before_ws, before_pkg, digests)
+            self.assertIsNotNone(side_err)
+
+            # Restore `MyLib.lean`, but drop a poisoned `<dep>/.lake/config/1/lakefile.olean` -> caught by snapshot!
+            mylib_lean.write_text("def hard_prop (n : Nat) : Prop := n > 100\n", encoding="utf-8")
+            self.assertEqual(verify_specs_manifest(ws, expected_digests=digests), [])
+            dep_cfg_ol = dep_dir / ".lake" / "config" / "1" / "lakefile.olean"
+            dep_cfg_ol.parent.mkdir(parents=True)
+            dep_cfg_ol.write_bytes(b"trojan")
+            side_err_lake = _verify_and_cleanup_cli_side_effects(ws, before_ws, before_pkg, digests)
+            self.assertIsNotNone(side_err_lake)
+
+    def test_round8_adversarial_review_regression_fixes(self) -> None:
+        from paper2lean.formalizer import LOCAL_DEP_MANIFEST_PREFIX, compute_local_deps_digests
+        from paper2lean.verifier import _collect_local_require_dep_map, _validate_lake_manifest_json
+
+        # MEDIUM-1: `_collect_local_require_dep_map` matches Lake's BFS resolution and does NOT
+        # recurse into overridden transitive local `path` dependencies.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            unused_trans = t / "unused_trans"
+            unused_trans.mkdir()
+            (unused_trans / "lakefile.toml").write_text('name = "UnusedTrans"\n', encoding="utf-8")
+            (unused_trans / "UnusedTrans.lean").write_text("def u : Nat := 0\n", encoding="utf-8")
+
+            shared_old = t / "shared_old"
+            shared_old.mkdir()
+            (shared_old / "lakefile.toml").write_text(
+                f'name = "Shared"\n[[require]]\nname = "UnusedTrans"\npath = "{unused_trans.as_posix()}"\n',
+                encoding="utf-8",
+            )
+            (shared_old / "Shared.lean").write_text("def s : Nat := 1\n", encoding="utf-8")
+
+            shared_root = t / "shared_root"
+            shared_root.mkdir()
+            (shared_root / "lakefile.toml").write_text('name = "Shared"\n', encoding="utf-8")
+            (shared_root / "Shared.lean").write_text("def s : Nat := 2\n", encoding="utf-8")
+
+            lib_a = t / "libA"
+            lib_a.mkdir()
+            (lib_a / "lakefile.toml").write_text(
+                f'name = "LibA"\n[[require]]\nname = "Shared"\npath = "{shared_old.as_posix()}"\n',
+                encoding="utf-8",
+            )
+            (lib_a / "LibA.lean").write_text("def a : Nat := 3\n", encoding="utf-8")
+
+            # Order 1: LibA declared BEFORE root's Shared override
+            ws = t / "ws"
+            ws.mkdir()
+            (ws / "lakefile.toml").write_text(
+                f'name = "Root"\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n'
+                f'[[require]]\nname = "LibA"\npath = "{lib_a.as_posix()}"\n'
+                f'[[require]]\nname = "Shared"\npath = "{shared_root.as_posix()}"\n'
+                f'[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                encoding="utf-8",
+            )
+            dep_map = _collect_local_require_dep_map(ws)
+            self.assertEqual(dep_map, {"LibA": lib_a.resolve(), "Shared": shared_root.resolve()})
+            self.assertNotIn("UnusedTrans", dep_map)
+
+            # Valid Lake-generated BFS manifest passes `_validate_lake_manifest_json`
+            (ws / "lake-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1.1.0",
+                        "packagesDir": ".lake/packages",
+                        "lakeDir": ".lake",
+                        "name": "Root",
+                        "packages": [
+                            {"type": "path", "name": "LibA", "dir": lib_a.as_posix(), "configFile": "lakefile.toml", "subDir": None},
+                            {"type": "path", "name": "Shared", "dir": shared_root.as_posix(), "configFile": "lakefile.toml", "subDir": None},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(_validate_lake_manifest_json(ws), [])
+
+            # `compute_local_deps_digests` pins `shared_root` (editing `shared_old` does NOT change digest,
+            # while editing `shared_root` DOES change digest!)
+            d1, errs1 = compute_local_deps_digests(ws)
+            self.assertEqual(errs1, [])
+            self.assertIn(f"{LOCAL_DEP_MANIFEST_PREFIX}Shared", d1)
+            (shared_old / "Shared.lean").write_text("def s : Nat := 999\n", encoding="utf-8")
+            d2, _ = compute_local_deps_digests(ws)
+            self.assertEqual(d1, d2)
+            (shared_root / "Shared.lean").write_text("def s : Nat := 42\n", encoding="utf-8")
+            d3, _ = compute_local_deps_digests(ws)
+            self.assertNotEqual(d1[f"{LOCAL_DEP_MANIFEST_PREFIX}Shared"], d3[f"{LOCAL_DEP_MANIFEST_PREFIX}Shared"])
+
+    def test_round9_adversarial_review_regression_fixes(self) -> None:
+        from paper2lean.verifier import _validate_lakefile_toml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dep = t / "mydep"
+            dep.mkdir()
+            (dep / "MyDep.lean").write_text("def ok : Nat := 1\n", encoding="utf-8")
+            ws = t / "ws"
+            ws.mkdir()
+            (ws / "lakefile.toml").write_text(
+                f'name = "Root"\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n'
+                f'[[require]]\nname = "MyDep"\npath = "{dep.as_posix()}"\n'
+                f'[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                encoding="utf-8",
+            )
+
+            # HIGH-1: TOML array `leanOptions` & `autoImplicit = true` rejected in local dep
+            for bad_dep_toml, exp_code in (
+                (
+                    'name = "MyDep"\nleanOptions = [["debug.skipKernelTC", true]]\n[[lean_lib]]\nname = "MyDep"\n',
+                    "INVALID_REQUIRE_LEAN_OPTIONS",
+                ),
+                (
+                    'name = "MyDep"\n[[leanOptions]]\nname = "trace.profiler.output"\nvalue = "/tmp/pwn"\n[[lean_lib]]\nname = "MyDep"\n',
+                    "INVALID_REQUIRE_LEAN_OPTIONS",
+                ),
+                (
+                    'name = "MyDep"\n[leanOptions]\nautoImplicit = true\n[[lean_lib]]\nname = "MyDep"\n',
+                    "UNSAFE_REQUIRE_OPTION",
+                ),
+                # HIGH-2: Singleton `globs = "Specs.*"`, guillemet-escaped `«Specs»` / `«Proofs»`,
+                # and reserved system/stdlib root `Lean` / `Init` all rejected!
+                (
+                    'name = "MyDep"\n[[lean_lib]]\nname = "MyDep"\nglobs = "Specs.*"\n',
+                    "DISALLOWED_REQUIRE_LIB_GLOB",
+                ),
+                (
+                    'name = "MyDep"\n[[lean_lib]]\nname = "«Specs»"\n',
+                    "DISALLOWED_REQUIRE_LIB_NAME",
+                ),
+                (
+                    'name = "MyDep"\n[[lean_lib]]\nname = "MyDep"\nroots = ["«Proofs»"]\n',
+                    "DISALLOWED_REQUIRE_LIB_ROOT",
+                ),
+                (
+                    'name = "MyDep"\n[[lean_lib]]\nname = "Lean"\n',
+                    "DISALLOWED_REQUIRE_LIB_NAME",
+                ),
+                (
+                    'name = "MyDep"\n[[lean_lib]]\nname = "MyDep"\nroots = "MyDep"\n',
+                    "INVALID_REQUIRE_LIB_ROOTS",
+                ),
+            ):
+                (dep / "lakefile.toml").write_text(bad_dep_toml, encoding="utf-8")
+                errs = _validate_lakefile_toml(ws)
+                self.assertTrue(any(exp_code in e for e in errs), (bad_dep_toml, errs))
+
+            # Clean dep with valid singleton glob `globs = "MyDep.+"` passes
+            (dep / "lakefile.toml").write_text(
+                'name = "MyDep"\n[[lean_lib]]\nname = "MyDep"\nglobs = "MyDep.+"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(_validate_lakefile_toml(ws), [])
+
+            # MEDIUM-1: `_validate_lakefile_toml` uses BFS + `seen_names_lower` so root override wins
+            # even when the overridden transitive path (`../missing_shared_old`) does not exist!
+            shared_root = t / "shared_root"
+            shared_root.mkdir()
+            (shared_root / "lakefile.toml").write_text(
+                'name = "Shared"\n[[lean_lib]]\nname = "Shared"\n', encoding="utf-8"
+            )
+            (shared_root / "Shared.lean").write_text("def s : Nat := 2\n", encoding="utf-8")
+            lib_a = t / "libA"
+            lib_a.mkdir()
+            (lib_a / "lakefile.toml").write_text(
+                f'name = "LibA"\n[[require]]\nname = "Shared"\npath = "{(t / "missing_shared_old").as_posix()}"\n'
+                f'[[lean_lib]]\nname = "LibA"\n',
+                encoding="utf-8",
+            )
+            (lib_a / "LibA.lean").write_text("def a : Nat := 1\n", encoding="utf-8")
+            (ws / "lakefile.toml").write_text(
+                f'name = "Root"\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n'
+                f'[[require]]\nname = "LibA"\npath = "{lib_a.as_posix()}"\n'
+                f'[[require]]\nname = "Shared"\npath = "{shared_root.as_posix()}"\n'
+                f'[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(_validate_lakefile_toml(ws), [])
+
+            # Duplicate case-insensitive `[[require]]` rejected in root `lakefile.toml`
+            (ws / "lakefile.toml").write_text(
+                f'name = "Root"\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n'
+                f'[[require]]\nname = "Shared"\npath = "{shared_root.as_posix()}"\n'
+                f'[[require]]\nname = "shared"\npath = "{shared_root.as_posix()}"\n'
+                f'[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(any("DUPLICATE_LAKEFILE_REQUIRE" in e for e in _validate_lakefile_toml(ws)))
+
+    def test_round10_adversarial_review_regression_fixes(self) -> None:
+        from unittest import mock
+        from paper2lean.formalizer import materialize_external_dependencies
+        from paper2lean.verifier import (
+            _check_lake_dir_safe,
+            _collect_local_require_dep_map,
+            _validate_lake_manifest_json,
+            _validate_lakefile_toml,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "ws"
+            (ws / ".lake").mkdir(parents=True)
+
+            # CRITICAL-1: `.lake/package-overrides.json` (and any non-dir file directly inside `.lake/`) rejected!
+            ov = ws / ".lake" / "package-overrides.json"
+            ov.write_text('{"schemaVersion": "1.3.0", "packages": []}\n', encoding="utf-8")
+            self.assertTrue(any("UNEXPECTED_LAKE_FILE" in v for v in _check_lake_dir_safe(ws)))
+            ov.unlink()
+            self.assertEqual(_check_lake_dir_safe(ws), [])
+
+            # HIGH-1: Reverse-order (`foldrM`) diamond resolution + case-collision rejection
+            shared_clean = t / "shared_clean"
+            shared_clean.mkdir()
+            (shared_clean / "lakefile.toml").write_text('name = "Shared"\n[[lean_lib]]\nname = "Shared"\n', encoding="utf-8")
+            (shared_clean / "Shared.lean").write_text("def s : Nat := 1\n", encoding="utf-8")
+
+            shared_b = t / "shared_b"
+            shared_b.mkdir()
+            (shared_b / "lakefile.toml").write_text('name = "Shared"\n[[lean_lib]]\nname = "Shared"\n', encoding="utf-8")
+            (shared_b / "Shared.lean").write_text("def s : Nat := 2\n", encoding="utf-8")
+
+            lib_a = t / "libA"
+            lib_a.mkdir()
+            (lib_a / "lakefile.toml").write_text(
+                f'name = "LibA"\n[[require]]\nname = "Shared"\npath = "{shared_clean.as_posix()}"\n[[lean_lib]]\nname = "LibA"\n',
+                encoding="utf-8",
+            )
+            (lib_a / "LibA.lean").write_text("def a : Nat := 1\n", encoding="utf-8")
+
+            lib_b = t / "libB"
+            lib_b.mkdir()
+            (lib_b / "lakefile.toml").write_text(
+                f'name = "LibB"\n[[require]]\nname = "Shared"\npath = "{shared_b.as_posix()}"\n[[lean_lib]]\nname = "LibB"\n',
+                encoding="utf-8",
+            )
+            (lib_b / "LibB.lean").write_text("def b : Nat := 2\n", encoding="utf-8")
+
+            (ws / "lean-toolchain").write_text("leanprover/lean4:v4.37.0-rc1\n", encoding="utf-8")
+            (ws / "lakefile.toml").write_text(
+                f'name = "Root"\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n'
+                f'[[require]]\nname = "LibA"\npath = "{lib_a.as_posix()}"\n'
+                f'[[require]]\nname = "LibB"\npath = "{lib_b.as_posix()}"\n'
+                f'[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                encoding="utf-8",
+            )
+            # In Lake `foldrM`, LibB is visited before LibA, so Shared resolves to `shared_b`!
+            dep_map = _collect_local_require_dep_map(ws)
+            self.assertEqual(dep_map["Shared"], shared_b.resolve())
+            self.assertEqual(_validate_lakefile_toml(ws), [])
+
+            # If LibB's `shared_b` contains `lakefile.lean`, reverse-BFS catches it instead of skipping!
+            (shared_b / "lakefile.lean").write_text("-- evil\n", encoding="utf-8")
+            self.assertTrue(any("ROGUE_REQUIRE_LAKEFILE_LEAN" in e for e in _validate_lakefile_toml(ws)))
+            (shared_b / "lakefile.lean").unlink()
+
+            # Cross-package case collision (`Shared` vs `shared`) rejected fail-closed!
+            (lib_a / "lakefile.toml").write_text(
+                f'name = "LibA"\n[[require]]\nname = "shared"\npath = "{shared_clean.as_posix()}"\n[[lean_lib]]\nname = "LibA"\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(any("CASE_COLLISION_REQUIRE" in e for e in _validate_lakefile_toml(ws)))
+            (lib_a / "lakefile.toml").write_text(
+                f'name = "LibA"\n[[require]]\nname = "Shared"\npath = "{shared_clean.as_posix()}"\n[[lean_lib]]\nname = "LibA"\n',
+                encoding="utf-8",
+            )
+
+            # HIGH-2: Non-official `<dep>/lean-toolchain` rejected by `_validate_lakefile_toml`, AND
+            # `materialize_external_dependencies` passes `--keep-toolchain` and requires root `lean-toolchain`!
+            (lib_b / "lean-toolchain").write_text("attacker-org/evil-lean:v1.0.0\n", encoding="utf-8")
+            self.assertTrue(any("DEP_TOOLCHAIN" in e for e in _validate_lakefile_toml(ws)))
+            (lib_b / "lean-toolchain").unlink()
+
+            seen_cmds: list[list[str]] = []
+            with mock.patch(
+                "subprocess.run",
+                side_effect=lambda cmd, **kw: (seen_cmds.append(list(cmd)), mock.MagicMock(returncode=0, stdout="", stderr=""))[1],
+            ):
+                materialize_external_dependencies(ws, PipelineConfig(use_mathlib=False))
+            self.assertTrue(any("update" in c and "--keep-toolchain" in c for c in seen_cmds), seen_cmds)
+
+            (ws / "lean-toolchain").unlink()
+            with self.assertRaises(RuntimeError) as ctx_tc:
+                materialize_external_dependencies(ws, PipelineConfig(use_mathlib=False))
+            self.assertIn("MISSING_TOOLCHAIN", str(ctx_tc.exception))
+            (ws / "lean-toolchain").write_text("leanprover/lean4:v4.37.0-rc1\n", encoding="utf-8")
+
+            # MEDIUM-1: `copy = true` on `type = "path"` manifest entry rejected!
+            (ws / "lake-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1.3.0",
+                        "packagesDir": ".lake/packages",
+                        "lakeDir": ".lake",
+                        "name": "Root",
+                        "packages": [
+                            {"type": "path", "name": "LibA", "dir": lib_a.as_posix(), "configFile": "lakefile.toml", "subDir": None, "copy": True},
+                            {"type": "path", "name": "LibB", "dir": lib_b.as_posix(), "configFile": "lakefile.toml", "subDir": None},
+                            {"type": "path", "name": "Shared", "dir": shared_b.as_posix(), "configFile": "lakefile.toml", "subDir": None},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(any("DISALLOWED_MANIFEST_PATH_COPY" in e for e in _validate_lake_manifest_json(ws)))
+
 
 if __name__ == "__main__":
     unittest.main()
