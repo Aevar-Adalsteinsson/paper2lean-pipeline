@@ -4677,9 +4677,10 @@ class GoldenLibraryTests(unittest.TestCase):
             outside = Path(tmp) / "outside.txt"
             outside.write_text("secret\n", encoding="utf-8")
             doc_link = bat / "docs" / "README.md"
+            rel_readme_target = os.path.join("..", "README.md")
             can_symlink = False
             try:
-                os.symlink("../README.md", doc_link)
+                os.symlink(rel_readme_target, doc_link)
                 can_symlink = True
             except OSError:
                 can_symlink = False
@@ -4687,10 +4688,10 @@ class GoldenLibraryTests(unittest.TestCase):
             if can_symlink:
                 digs, syms = _snapshot_lake_packages_digests(ws_sym)
                 self.assertEqual(syms, [])
-                self.assertEqual(digs.get(Path("batteries/docs/README.md")), "SYMLINK:../README.md")
+                self.assertEqual(digs.get(Path("batteries/docs/README.md")), f"SYMLINK:{rel_readme_target}")
 
                 code_link = bat / "docs" / "Evil.lean"
-                os.symlink("../README.md", code_link)
+                os.symlink(rel_readme_target, code_link)
                 _, syms_code = _snapshot_lake_packages_digests(ws_sym)
                 self.assertTrue(any("Evil.lean" in s for s in syms_code))
                 code_link.unlink()
