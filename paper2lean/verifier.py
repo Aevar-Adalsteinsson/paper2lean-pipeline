@@ -3259,6 +3259,7 @@ def _run_native_kernel_comparator_and_check(
     project_dir: Path,
     config: PipelineConfig,
     comp_cfg: dict,
+    use_bwrap: bool = False,
 ) -> tuple[bool, bool, list[str], list[str]]:
     project_dir = project_dir.resolve()
     errors: list[str] = []
@@ -3320,8 +3321,13 @@ def _run_native_kernel_comparator_and_check(
             lc_args.append("--fresh")
         lc_args.append(mod)
         try:
-            lc_cmd = _lake_cmd(config, *lc_args, forbidden_root=project_dir)
-        except FileNotFoundError as exc:
+            lc_cmd = _maybe_sandbox_cmd(
+                _lake_cmd(config, *lc_args, forbidden_root=project_dir),
+                project_dir,
+                use_bwrap=use_bwrap,
+                ro_lake=True,
+            )
+        except (FileNotFoundError, ValueError) as exc:
             check_ok = False
             errors.append(str(exc))
             break
@@ -3341,7 +3347,12 @@ def _run_native_kernel_comparator_and_check(
         ]
         if has_sanity:
             cmp_args.append("--check-sanity")
-        cmp_cmd = _lake_cmd(config, *cmp_args, forbidden_root=project_dir)
+        cmp_cmd = _maybe_sandbox_cmd(
+            _lake_cmd(config, *cmp_args, forbidden_root=project_dir),
+            project_dir,
+            use_bwrap=use_bwrap,
+            ro_lake=True,
+        )
     except (ValueError, FileNotFoundError) as exc:
         errors.append(str(exc))
         return False, check_ok, sorted(axioms_used), errors
@@ -3623,66 +3634,88 @@ def verify_lean_project(
             "OS sandboxing disabled (`require_sandbox = false`); enable `require_sandbox = true` when verifying untrusted workspaces."
         )
 
-    comp_rc, comp_out, comp_err = _run_subprocess(
-        _lake_cmd(config, "comparator", "--config", "comparator.json", *extra_flags, forbidden_root=project_dir),
-        project_dir,
-        timeout=300,
-    )
-    check_rc, check_out, check_err = _run_subprocess(
-        _lake_cmd(config, "check", *extra_flags, forbidden_root=project_dir), project_dir, timeout=300
-    )
-
-    comp_json = _parse_last_json_object(comp_out)
-    check_json = _parse_last_json_object(check_out)
+    comp_json: dict = {}
+    check_json: dict = {}
     axioms_used: list[str] = []
+    startup_failure = False
+    used_native_bwrap_for_local_deps = False
 
-    explicit_rejection = (
-        comp_rc == 1
-        or check_rc == 1
-        or comp_json.get("judgement") == "rejected"
-        or check_json.get("judgement") == "rejected"
-    )
-    startup_failure = (comp_rc == 2 or check_rc == 2) and not explicit_rejection
-
-    if startup_failure and not config.require_sandbox:
+    # Lean 4.37's built-in `lake comparator` / `lake check` `bwrap` masks `/tmp` and `/home`
+    # without re-binding external `type: "path"` dependencies. For workspaces with audited local
+    # `path` dependencies on Linux `bwrap` hosts, run our native `leanchecker` + transitive
+    # `Lean.importModules` comparator directly inside `paper2lean`'s `bwrap` (`ro_lake=True`,
+    # `--ro-bind` on workspace + `.lake` + every audited local `path` dep, `--unshare-net`).
+    if has_bwrap and _collect_local_require_dep_dirs(project_dir):
+        used_native_bwrap_for_local_deps = True
         warnings.append(
-            "lake comparator/check could not start on this host (rc=2); "
-            "verified via native Lean 4 core `leanchecker` + transitive `Lean.importModules` kernel comparator."
+            "Workspace uses external local `path` dependencies; verified via `bwrap`-sandboxed "
+            "`leanchecker` + transitive `Lean.importModules` kernel comparator (Lake's built-in "
+            "`lake comparator`/`lake check` sandbox masks `/tmp` and `/home` external path deps)."
         )
         comparator_ok, check_ok, axioms_used, fb_errors = _run_native_kernel_comparator_and_check(
-            project_dir, config, comp_cfg
+            project_dir, config, comp_cfg, use_bwrap=use_bwrap
         )
         errors.extend(fb_errors)
     else:
-        comparator_ok = comp_rc == 0 and comp_json.get("judgement") == "accepted"
-        if not comparator_ok:
-            errors.append(
-                f"lake comparator rejected (rc={comp_rc}): {(comp_out or comp_err).strip()[:1000]}"
-            )
-        check_ok = check_rc == 0 and check_json.get("judgement") == "accepted"
-        if not check_ok:
-            errors.append(
-                f"lake check rejected (rc={check_rc}): {(check_out or check_err).strip()[:1000]}"
-            )
-        if config.require_sandbox:
-            if comp_json.get("sandboxed") is not True:
-                comparator_ok = False
-                errors.append("require_sandbox=true but `lake comparator` did not report `sandboxed: true`.")
-            if check_json.get("sandboxed") is not True:
-                check_ok = False
-                errors.append("require_sandbox=true but `lake check` did not report `sandboxed: true`.")
-        sanity_errs = _verify_sanity_module(project_dir, config, use_bwrap=use_bwrap)
-        if sanity_errs:
-            check_ok = False
-            errors.extend(sanity_errs)
+        comp_rc, comp_out, comp_err = _run_subprocess(
+            _lake_cmd(config, "comparator", "--config", "comparator.json", *extra_flags, forbidden_root=project_dir),
+            project_dir,
+            timeout=300,
+        )
+        check_rc, check_out, check_err = _run_subprocess(
+            _lake_cmd(config, "check", *extra_flags, forbidden_root=project_dir), project_dir, timeout=300
+        )
 
-        ax_str = _extract_check_axioms_string(check_json)
-        found_axioms: set[str] = set()
-        for m in re.finditer(r"Uses axioms:\s*([^\n]+)", ax_str):
-            for a in m.group(1).split(","):
-                if a.strip():
-                    found_axioms.add(a.strip())
-        axioms_used = sorted(found_axioms)
+        comp_json = _parse_last_json_object(comp_out)
+        check_json = _parse_last_json_object(check_out)
+
+        explicit_rejection = (
+            comp_rc == 1
+            or check_rc == 1
+            or comp_json.get("judgement") == "rejected"
+            or check_json.get("judgement") == "rejected"
+        )
+        startup_failure = (comp_rc == 2 or check_rc == 2) and not explicit_rejection
+
+        if startup_failure and not config.require_sandbox:
+            warnings.append(
+                "lake comparator/check could not start on this host (rc=2); "
+                "verified via native Lean 4 core `leanchecker` + transitive `Lean.importModules` kernel comparator."
+            )
+            comparator_ok, check_ok, axioms_used, fb_errors = _run_native_kernel_comparator_and_check(
+                project_dir, config, comp_cfg, use_bwrap=False
+            )
+            errors.extend(fb_errors)
+        else:
+            comparator_ok = comp_rc == 0 and comp_json.get("judgement") == "accepted"
+            if not comparator_ok:
+                errors.append(
+                    f"lake comparator rejected (rc={comp_rc}): {(comp_out or comp_err).strip()[:1000]}"
+                )
+            check_ok = check_rc == 0 and check_json.get("judgement") == "accepted"
+            if not check_ok:
+                errors.append(
+                    f"lake check rejected (rc={check_rc}): {(check_out or check_err).strip()[:1000]}"
+                )
+            if config.require_sandbox:
+                if comp_json.get("sandboxed") is not True:
+                    comparator_ok = False
+                    errors.append("require_sandbox=true but `lake comparator` did not report `sandboxed: true`.")
+                if check_json.get("sandboxed") is not True:
+                    check_ok = False
+                    errors.append("require_sandbox=true but `lake check` did not report `sandboxed: true`.")
+            sanity_errs = _verify_sanity_module(project_dir, config, use_bwrap=use_bwrap)
+            if sanity_errs:
+                check_ok = False
+                errors.extend(sanity_errs)
+
+            ax_str = _extract_check_axioms_string(check_json)
+            found_axioms: set[str] = set()
+            for m in re.finditer(r"Uses axioms:\s*([^\n]+)", ax_str):
+                for a in m.group(1).split(","):
+                    if a.strip():
+                        found_axioms.add(a.strip())
+            axioms_used = sorted(found_axioms)
 
     forbidden_axioms = [a for a in axioms_used if a not in set(config.permitted_axioms)]
     if forbidden_axioms:
@@ -3740,9 +3773,12 @@ def verify_lean_project(
                 )
                 extra_kernels_ok = False
 
-    sandbox_verified = bool(comp_json.get("sandboxed", False)) and bool(
-        check_json.get("sandboxed", False) if not startup_failure else False
-    )
+    if used_native_bwrap_for_local_deps:
+        sandbox_verified = bool(use_bwrap)
+    else:
+        sandbox_verified = bool(comp_json.get("sandboxed", False)) and bool(
+            check_json.get("sandboxed", False) if not startup_failure else False
+        )
     accepted = static_ok and build_ok and comparator_ok and check_ok and extra_kernels_ok
     return VerificationReport(
         accepted=accepted,
