@@ -7,13 +7,14 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 from paper2lean import cli
 from paper2lean.config import PipelineConfig
 from paper2lean.formalizer import freeze_specs_manifest, unfreeze_specs, verify_spec_equivalence
-from paper2lean.verifier import verify_lean_project
+from paper2lean.verifier import _maybe_sandbox_cmd, verify_lean_project
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -46,6 +47,28 @@ def _detect_installed_lean_toolchain() -> str | None:
 
 
 INSTALLED_TOOLCHAIN = _detect_installed_lean_toolchain()
+
+
+def _can_run_bwrap() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        return False
+    proc = subprocess.run(
+        [bwrap, "--ro-bind", "/", "/", "--unshare-net", "--die-with-parent", "--", "/bin/true"],
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+REQUIRE_BWRAP_TEST = os.environ.get("P2L_REQUIRE_BWRAP_TEST", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
 
 
 @unittest.skipUnless(INSTALLED_TOOLCHAIN, "No Lean 4 toolchain installed in elan")
@@ -377,6 +400,200 @@ For all $a, b \in \mathbb{Z}$, $0 \le (a - b)^2$.
                     self.assertFalse(neq_ok)
                 finally:
                     unfreeze_specs(min_dir)
+            finally:
+                unfreeze_specs(out_dir)
+
+    @unittest.skipUnless(
+        REQUIRE_BWRAP_TEST or (sys.platform.startswith("linux") and _can_run_bwrap()),
+        "Linux bubblewrap (`bwrap`) user-namespace sandbox not available on this host",
+    )
+    def test_linux_bwrap_sandbox_end_to_end_and_local_dep_under_tmp(self) -> None:
+        assert INSTALLED_TOOLCHAIN is not None
+        self.assertTrue(
+            _can_run_bwrap(),
+            "P2L_REQUIRE_BWRAP_TEST=1 is set, but `bwrap --ro-bind / / --unshare-net -- /bin/true` failed.",
+        )
+        cfg_bwrap = PipelineConfig(
+            lean_toolchain=INSTALLED_TOOLCHAIN,
+            use_mathlib=False,
+            enable_lean_explore=False,
+            require_sandbox=True,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="p2l_bwrap_e2e_") as tmp:
+            t = Path(tmp)
+            out_dir = t / "workspace"
+            cfg_file = t / "bwrap_cfg.toml"
+            cfg_file.write_text(
+                f'[pipeline]\nmode = "autonomous"\nlean_toolchain = "{INSTALLED_TOOLCHAIN}"\n'
+                f"[retrieval]\nenable_lean_explore = false\n"
+                f"[verification]\nrequire_sandbox = true\n",
+                encoding="utf-8",
+            )
+            try:
+                # 1. Full autonomous CLI run + Stage 6 verification strictly inside Linux `bwrap`
+                rc_ok = cli.main(
+                    [
+                        "run",
+                        str(REPO_ROOT / "examples" / "sample_paper.tex"),
+                        "--specs",
+                        str(REPO_ROOT / "examples" / "sample_specs.json"),
+                        "--config",
+                        str(cfg_file),
+                        "--out",
+                        str(out_dir),
+                        "--mode",
+                        "autonomous",
+                    ]
+                )
+                self.assertEqual(rc_ok, 0, "Expected full pipeline with require_sandbox=true to succeed")
+
+                rep = verify_lean_project(out_dir, cfg_bwrap)
+                self.assertTrue(rep.accepted, f"bwrap verify failed: {rep.errors}")
+                self.assertTrue(rep.sandboxed)
+                self.assertTrue(rep.build_ok)
+                self.assertTrue(rep.comparator_ok)
+                self.assertTrue(rep.check_ok)
+                self.assertTrue(rep.static_audit_ok)
+                self.assertEqual(rep.raw_comparator_json.get("sandboxed"), True)
+                self.assertEqual(rep.raw_check_json.get("sandboxed"), True)
+                self.assertTrue(
+                    set(rep.axioms_used).issubset({"propext", "Classical.choice", "Quot.sound"}),
+                    rep.axioms_used,
+                )
+
+                # 2. Verify real OS-level `bwrap` read-only confinement on workspace and `ro_lake=True`
+                pwn_ws = out_dir / "pwn_should_fail.txt"
+                ro_ws_cmd = _maybe_sandbox_cmd(
+                    ["/bin/sh", "-c", f"touch '{pwn_ws}'"],
+                    out_dir,
+                    use_bwrap=True,
+                    ro_lake=False,
+                )
+                self.assertNotEqual(
+                    subprocess.run(ro_ws_cmd, capture_output=True, check=False).returncode, 0
+                )
+                self.assertFalse(pwn_ws.exists())
+
+                pwn_lake_ro = out_dir / ".lake" / "pwn_ro_lake.txt"
+                ro_lake_cmd = _maybe_sandbox_cmd(
+                    ["/bin/sh", "-c", f"touch '{pwn_lake_ro}'"],
+                    out_dir,
+                    use_bwrap=True,
+                    ro_lake=True,
+                )
+                self.assertNotEqual(
+                    subprocess.run(ro_lake_cmd, capture_output=True, check=False).returncode, 0
+                )
+                self.assertFalse(pwn_lake_ro.exists())
+
+                # 3. Verify Stage 3.5 `verify_spec_equivalence` inside real `bwrap`
+                eq_ok, eq_msg = verify_spec_equivalence(
+                    out_dir,
+                    cfg_bwrap,
+                    "theorem t_old (x : Int) : let a := x; a = x := by sorry",
+                    "theorem t_new (x : Int) : x = x := by sorry",
+                    is_definition=False,
+                )
+                self.assertTrue(eq_ok, eq_msg)
+
+                # 4. Verify `/tmp`-hosted local `path` `[[require]]` dependency builds & verifies
+                #    inside real `bwrap`, and post-freeze edits to the local dep are rejected!
+                dep_dir = t / "mylib"
+                dep_dir.mkdir()
+                (dep_dir / "lean-toolchain").write_text(f"{INSTALLED_TOOLCHAIN}\n", encoding="utf-8")
+                (dep_dir / "lakefile.toml").write_text(
+                    'name = "MyLib"\n[[lean_lib]]\nname = "MyLib"\n',
+                    encoding="utf-8",
+                )
+                mylib_lean = dep_dir / "MyLib.lean"
+                mylib_lean.write_text("def doublePos (n : Nat) : Nat := 2 * n + 1\n", encoding="utf-8")
+
+                ws_dep = t / "ws_dep"
+                (ws_dep / "Specs").mkdir(parents=True)
+                (ws_dep / "Proofs").mkdir(parents=True)
+                (ws_dep / "lean-toolchain").write_text(f"{INSTALLED_TOOLCHAIN}\n", encoding="utf-8")
+                (ws_dep / "lakefile.toml").write_text(
+                    'name = "DepWs"\n'
+                    'defaultTargets = ["Proofs"]\n'
+                    "[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n"
+                    f'[[require]]\nname = "MyLib"\npath = "{dep_dir.as_posix()}"\n'
+                    '[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
+                    encoding="utf-8",
+                )
+                (ws_dep / "lake-manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "version": "1.1.0",
+                            "packagesDir": ".lake/packages",
+                            "lakeDir": ".lake",
+                            "name": "DepWs",
+                            "packages": [
+                                {
+                                    "type": "path",
+                                    "name": "MyLib",
+                                    "dir": dep_dir.as_posix(),
+                                    "configFile": "lakefile.toml",
+                                    "subDir": None,
+                                }
+                            ],
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                (ws_dep / "Specs.lean").write_text(
+                    "import Specs.Defs\nimport Specs.Challenge\nimport Specs.Sanity\n", encoding="utf-8"
+                )
+                (ws_dep / "Specs" / "Defs.lean").write_text(
+                    "import MyLib\nset_option autoImplicit false\nset_option relaxedAutoImplicit false\n",
+                    encoding="utf-8",
+                )
+                (ws_dep / "Specs" / "Challenge.lean").write_text(
+                    "import Specs.Defs\nset_option autoImplicit false\nset_option relaxedAutoImplicit false\n"
+                    "theorem thm_double_pos (n : Nat) : 1 ≤ doublePos n := by sorry\n",
+                    encoding="utf-8",
+                )
+                (ws_dep / "Specs" / "Sanity.lean").write_text(
+                    "import Specs.Defs\nset_option autoImplicit false\nset_option relaxedAutoImplicit false\n"
+                    "theorem _p2l_sanity_1 : doublePos 2 = 5 := rfl\n",
+                    encoding="utf-8",
+                )
+                (ws_dep / "Proofs.lean").write_text("import Proofs.Solution\n", encoding="utf-8")
+                (ws_dep / "Proofs" / "Solution.lean").write_text(
+                    "import Specs.Defs\nset_option autoImplicit false\nset_option relaxedAutoImplicit false\n"
+                    "theorem thm_double_pos (n : Nat) : 1 ≤ doublePos n := by\n"
+                    "  simp [doublePos]\n",
+                    encoding="utf-8",
+                )
+                (ws_dep / "comparator.json").write_text(
+                    json.dumps(
+                        {
+                            "challenge_module": "Specs.Challenge",
+                            "solution_module": "Proofs.Solution",
+                            "theorem_names": ["thm_double_pos"],
+                            "definition_names": [],
+                            "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                try:
+                    _, dep_digests = freeze_specs_manifest(ws_dep)
+                    rep_dep = verify_lean_project(ws_dep, cfg_bwrap, expected_digests=dep_digests)
+                    self.assertTrue(rep_dep.accepted, f"bwrap local-dep verify failed: {rep_dep.errors}")
+                    self.assertTrue(rep_dep.sandboxed)
+
+                    # Post-freeze mutation of external local dep -> REJECTED!
+                    mylib_lean.write_text("def doublePos (_ : Nat) : Nat := 1\n", encoding="utf-8")
+                    rep_tamper = verify_lean_project(ws_dep, cfg_bwrap, expected_digests=dep_digests)
+                    self.assertFalse(rep_tamper.accepted)
+                    self.assertTrue(any("FROZEN_SPEC_TAMPERED" in e for e in rep_tamper.errors), rep_tamper.errors)
+                finally:
+                    unfreeze_specs(ws_dep)
             finally:
                 unfreeze_specs(out_dir)
 

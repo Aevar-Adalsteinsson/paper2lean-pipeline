@@ -72,8 +72,25 @@ Adopting the methodology from *"Tools for Building a Golden Library for All of M
    python -m unittest discover -s tests -v
    ```
 
-## Sandboxing & Windows Notes
-- Lean 4.35+ uses Linux `bubblewrap` (`bwrap`) for OS-level sandboxing. For untrusted workspaces in CI or production, run on Linux / WSL2 with `require_sandbox = true`.
+## Docker & Linux `bwrap` Sandbox
+
+For OS-level isolation (`require_sandbox = true` with Linux `bubblewrap` and Lean `v4.37.0-rc1` `lake comparator` / `lake check`), build and run the included non-root [`Dockerfile`](Dockerfile):
+
+```bash
+docker build -t paper2lean:latest .
+
+# Run unit + real Lean 4 + bwrap E2E tests inside the container:
+# (nested `bwrap` user namespaces inside Docker require unconfined seccomp/apparmor)
+docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  --entrypoint python3 paper2lean:latest \
+  -m unittest discover -s tests -v
+
+# Verify an untrusted workspace mounted into /work:
+docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  -v "$PWD/build/sample:/work" paper2lean:latest verify /work
+```
+
+- GitHub Actions CI (`.github/workflows/ci.yml`) runs both the cross-platform unit test matrix (`ubuntu-latest` & `windows-latest`, Python `3.11` & `3.13`) and a dedicated **`lean-bwrap-e2e`** job on `ubuntu-latest` executing `tests/test_lean_e2e.py` with real Lean `v4.37.0-rc1` and `require_sandbox = true`.
 - On Windows (`require_sandbox = false`), Stage 6 falls back to Lean 4's native `leanchecker` + transitive `Lean.importModules` kernel comparator with process-tree timeout cleanup (`taskkill /F /T`).
 
 ## License

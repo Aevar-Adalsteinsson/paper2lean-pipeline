@@ -28,3 +28,54 @@ jobs:
 
       - name: Run unit & security regression test suite
         run: python -m unittest tests.test_pipeline_unit -v
+
+  lean-bwrap-e2e:
+    runs-on: ubuntu-latest
+    env:
+      LEAN_TOOLCHAIN: leanprover/lean4:v4.37.0-rc1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install bubblewrap and enable unprivileged userns (Ubuntu 24.04 AppArmor)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          if ! bwrap --ro-bind / / --unshare-net --die-with-parent -- /bin/true 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --ro-bind / / --unshare-net --die-with-parent -- /bin/true
+
+      - name: Cache elan + Lean 4 toolchain
+        id: cache-elan
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-linux-x64-${{ env.LEAN_TOOLCHAIN }}
+
+      - name: Install elan & Lean 4 toolchain
+        if: steps.cache-elan.outputs.cache-hit != 'true'
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain "${LEAN_TOOLCHAIN}"
+
+      - name: Configure elan PATH and verify Lean 4 + leanchecker
+        run: |
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.elan/bin/elan" default "${LEAN_TOOLCHAIN}"
+          "${HOME}/.elan/bin/lean" --version
+          "${HOME}/.elan/bin/lake" --version
+
+      - name: Install package (editable, zero runtime deps)
+        run: python -m pip install --no-deps -e .
+
+      - name: Run real Lean 4 + Linux bwrap sandbox E2E test suite
+        env:
+          P2L_REQUIRE_BWRAP_TEST: "1"
+          P2L_TEST_TOOLCHAIN: ${{ env.LEAN_TOOLCHAIN }}
+        run: python -m unittest tests.test_lean_e2e -v
