@@ -13,7 +13,12 @@ import unittest
 
 from paper2lean import cli
 from paper2lean.config import PipelineConfig
-from paper2lean.formalizer import freeze_specs_manifest, unfreeze_specs, verify_spec_equivalence
+from paper2lean.formalizer import (
+    freeze_specs_manifest,
+    materialize_external_dependencies,
+    unfreeze_specs,
+    verify_spec_equivalence,
+)
 from paper2lean.verifier import _maybe_sandbox_cmd, verify_lean_project
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -521,28 +526,6 @@ For all $a, b \in \mathbb{Z}$, $0 \le (a - b)^2$.
                     '[[lean_lib]]\nname = "Specs"\n[[lean_lib]]\nname = "Proofs"\n',
                     encoding="utf-8",
                 )
-                (ws_dep / "lake-manifest.json").write_text(
-                    json.dumps(
-                        {
-                            "version": "1.1.0",
-                            "packagesDir": ".lake/packages",
-                            "lakeDir": ".lake",
-                            "name": "DepWs",
-                            "packages": [
-                                {
-                                    "type": "path",
-                                    "name": "MyLib",
-                                    "dir": dep_dir.as_posix(),
-                                    "configFile": "lakefile.toml",
-                                    "subDir": None,
-                                }
-                            ],
-                        },
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
                 (ws_dep / "Specs.lean").write_text(
                     "import Specs.Defs\nimport Specs.Challenge\nimport Specs.Sanity\n", encoding="utf-8"
                 )
@@ -582,6 +565,7 @@ For all $a, b \in \mathbb{Z}$, $0 \le (a - b)^2$.
                     encoding="utf-8",
                 )
                 try:
+                    materialize_external_dependencies(ws_dep, cfg_bwrap)
                     _, dep_digests = freeze_specs_manifest(ws_dep)
                     rep_dep = verify_lean_project(ws_dep, cfg_bwrap, expected_digests=dep_digests)
                     self.assertTrue(rep_dep.accepted, f"bwrap local-dep verify failed: {rep_dep.errors}")
