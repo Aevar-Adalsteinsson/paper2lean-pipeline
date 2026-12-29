@@ -67,7 +67,20 @@ Adopting the methodology from *"Tools for Building a Golden Library for All of M
    ```powershell
    python -m paper2lean.cli verify build/sample
    ```
-7. **Run the test suite (unit + real Lean 4 end-to-end tests):**
+7. **Build a fast namespace-aware BM25+ Mathlib / library index (`.json.gz`) for Stage 2 grounding:**
+   ```powershell
+   python -m paper2lean.cli index build/mathlib_ws/.lake/packages/mathlib --out build/mathlib_index.json.gz --name mathlib
+   ```
+   Then point `[retrieval] local_library_paths = ["mathlib=build/mathlib_index.json.gz"]` in `config.toml` so Stage 2 & Stage 3 ground declarations and auto-import exact `Mathlib.*` modules in milliseconds.
+8. **Run the multi-field end-to-end benchmark harness (`benchmarks/manifest.json`):**
+   ```powershell
+   # Oracle-spec baseline across all 4 mathematical fields (Number Theory, Combinatorics, Algebra, Analysis):
+   python -m paper2lean.cli benchmark benchmarks/manifest.json --out build/bench --mode oracle
+
+   # Live LLM autoformalization + neural proving benchmark (with your own config.toml):
+   python -m paper2lean.cli benchmark benchmarks/manifest.json --out build/bench_llm --mode auto --config config.toml
+   ```
+9. **Run the test suite (unit + real Lean 4 end-to-end tests):**
    ```powershell
    python -m unittest discover -s tests -v
    ```

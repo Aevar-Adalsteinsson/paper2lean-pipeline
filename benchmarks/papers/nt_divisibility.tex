@@ -1,0 +1,17 @@
+\documentclass{article}
+\title{Linear Combination Divisibility and Even Square Parity}
+\begin{document}
+
+\begin{definition}[Integer Divisibility]\label{def:int_div}
+An integer $d$ divides an integer $n$ if there exists $k \in \mathbb{Z}$ such that $n = d \cdot k$.
+\end{definition}
+
+\begin{lemma}[Linear Combination Closure]\label{lem:div_lincomb}
+If $d$ divides $a$ and $d$ divides $b$ in the sense of Definition~\ref{def:int_div}, then for all $u, v \in \mathbb{Z}$, $d$ divides $u a + v b$.
+\end{lemma}
+
+\begin{theorem}[Even Integer Square Divisibility]\label{thm:even_sq_four}
+If $2$ divides $n$ (Definition~\ref{def:int_div}), then $4$ divides $n^2$, and by Lemma~\ref{lem:div_lincomb} $4$ divides $n^2 + 4 m$ for every integer $m$.
+\end{theorem}
+
+\end{document}

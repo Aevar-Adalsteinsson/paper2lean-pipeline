@@ -1,0 +1,17 @@
+\documentclass{article}
+\title{Pairwise Averaging Energy Identity and Dirichlet Contraction}
+\begin{document}
+
+\begin{definition}[Scaled Pairwise Energy]\label{def:pair_energy}
+For two state values $x, y \in \mathbb{Z}$, define their quadratic energy $E(x, y) = x^2 + y^2$.
+\end{definition}
+
+\begin{lemma}[Parallelogram Energy Drop]\label{lem:parallelogram_drop}
+For all $x, y \in \mathbb{Z}$, the doubled average $s = x + y$ satisfies $2 E(x, y) - s^2 = (x - y)^2$ (Definition~\ref{def:pair_energy}).
+\end{lemma}
+
+\begin{theorem}[Averaging Energy Contraction]\label{thm:energy_contraction}
+By Definition~\ref{def:pair_energy} and Lemma~\ref{lem:parallelogram_drop}, for all $x, y \in \mathbb{Z}$, $(x + y)^2 \le 2 E(x, y)$, with equality when $x = y$.
+\end{theorem}
+
+\end{document}

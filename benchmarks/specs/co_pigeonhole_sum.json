@@ -1,0 +1,20 @@
+{
+  "def:triple_sum": {
+    "lean_spec": "def triple_sum (x y z : Int) : Int := x + y + z",
+    "sanity_checks": [
+      "example : triple_sum 1 2 3 = 6 := rfl"
+    ]
+  },
+  "lem:pigeonhole_two": {
+    "lean_spec": "theorem lem_pigeonhole_two (a b t : Int) (h : 2 * t ≤ a + b) : t ≤ a ∨ t ≤ b := by sorry",
+    "sanity_checks": [
+      "example : ∃ a b t : Int, 2 * t ≤ a + b := ⟨3, 5, 4, by omega⟩"
+    ]
+  },
+  "thm:pigeonhole_three": {
+    "lean_spec": "theorem thm_pigeonhole_three (x y z t : Int) (h : 3 * t ≤ triple_sum x y z) : t ≤ x ∨ t ≤ y ∨ t ≤ z := by sorry",
+    "sanity_checks": [
+      "example : ∃ x y z t : Int, 3 * t ≤ triple_sum x y z := ⟨2, 4, 6, 4, by simp [triple_sum]⟩"
+    ]
+  }
+}

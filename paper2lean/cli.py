@@ -7,10 +7,12 @@ import json
 from pathlib import Path
 import tomllib
 
+from .benchmark import run_benchmark_suite
 from .config import PipelineConfig
 from .formalizer import is_reparse_or_escape
 from .models import PipelineMode
 from .orchestrator import run_pipeline
+from .retrieval import build_lean_library_index
 from .verifier import (
     _workspace_declares_mathlib_transitively,
     is_official_lean_toolchain,
@@ -63,9 +65,44 @@ def main(argv: list[str] | None = None) -> int:
     ver_p.add_argument("workspace", type=Path, help="Path to Lean 4 workspace directory")
     ver_p.add_argument("--config", type=Path, help="Optional TOML config file")
 
+    idx_p = sub.add_parser(
+        "index",
+        help="Build a fast namespace-aware BM25+ declaration index (.json or .json.gz) from a Lean 4 library",
+    )
+    idx_p.add_argument("lean_dir", type=Path, help="Path to Lean 4 library directory (e.g. .lake/packages/mathlib)")
+    idx_p.add_argument("--out", type=Path, required=True, help="Output index file (.json or .json.gz)")
+    idx_p.add_argument("--name", default="mathlib", help="Logical library name (default: mathlib)")
+    idx_p.add_argument("--max-files", type=int, default=None, help="Optional cap on `.lean` files scanned")
+
+    bench_p = sub.add_parser(
+        "benchmark",
+        help="Run a reproducible multi-field end-to-end benchmark manifest and generate a scoreboard",
+    )
+    bench_p.add_argument(
+        "manifest",
+        type=Path,
+        nargs="?",
+        default=Path("benchmarks/manifest.json"),
+        help="Path to benchmark manifest JSON (default: benchmarks/manifest.json)",
+    )
+    bench_p.add_argument("--out", type=Path, required=True, help="Output directory for workspaces & scoreboard")
+    bench_p.add_argument("--config", type=Path, help="Optional TOML config file (e.g. LLM backend / Mathlib)")
+    bench_p.add_argument(
+        "--mode",
+        choices=["oracle", "auto"],
+        default="oracle",
+        help="oracle: use manifest specs; auto: full LLM autoformalization + neural proving",
+    )
+    bench_p.add_argument(
+        "--filter",
+        dest="task_filter",
+        help="Optional substring filter on task id, mathematical field, or tags",
+    )
+
     args = parser.parse_args(argv)
+    cfg_path = getattr(args, "config", None)
     try:
-        cfg = PipelineConfig.from_toml(args.config) if args.config else PipelineConfig()
+        cfg = PipelineConfig.from_toml(cfg_path) if cfg_path else PipelineConfig()
     except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
         print(f"Error loading config: {exc}")
         return 2
@@ -135,6 +172,43 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(json.dumps(rep.to_dict(), indent=2))
         return 0 if rep.accepted else 1
+
+    if args.command == "index":
+        if not args.lean_dir.is_dir():
+            print(f"Error: Lean library directory not found: {args.lean_dir}")
+            return 2
+        try:
+            entries = build_lean_library_index(
+                args.lean_dir,
+                library_name=args.name,
+                output_path=args.out,
+                max_files=args.max_files,
+            )
+        except (OSError, ValueError) as exc:
+            print(f"Index error: {exc}")
+            return 1
+        print(f"Indexed {len(entries)} declarations from {args.lean_dir} -> {args.out}")
+        return 0
+
+    if args.command == "benchmark":
+        if not args.manifest.is_file():
+            print(f"Error: benchmark manifest not found: {args.manifest}")
+            return 2
+        try:
+            report = run_benchmark_suite(
+                args.manifest,
+                args.out,
+                cfg,
+                mode=args.mode,
+                task_filter=args.task_filter,
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"Benchmark error: {exc}")
+            return 1
+        print(f"Benchmark JSON:   {report.json_report_path}")
+        print(f"Benchmark Report: {report.markdown_report_path}")
+        print(f"Verified:         {report.passed_count}/{len(report.tasks)} ({report.total_wall_seconds:.1f}s)")
+        return 0 if report.passed_count == len(report.tasks) else 1
 
     return 0
 

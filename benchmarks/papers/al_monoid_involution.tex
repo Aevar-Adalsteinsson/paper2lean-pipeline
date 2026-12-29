@@ -1,0 +1,17 @@
+\documentclass{article}
+\title{Affine Reflection Involutions and Fixed-Point Projection}
+\begin{document}
+
+\begin{definition}[Affine Reflection]\label{def:reflect}
+For a center $c \in \mathbb{Z}$, define the reflection $R_c(x) = 2 c - x$.
+\end{definition}
+
+\begin{lemma}[Involution Property]\label{lem:reflect_invol}
+The reflection $R_c$ of Definition~\ref{def:reflect} satisfies $R_c(R_c(x)) = x$ for all $x, c \in \mathbb{Z}$.
+\end{lemma}
+
+\begin{theorem}[Fixed Point Characterization]\label{thm:reflect_fixed}
+By Definition~\ref{def:reflect} and Lemma~\ref{lem:reflect_invol}, $R_c(x) = x$ if and only if $x = c$, and $R_c(x) + x = 2 c$.
+\end{theorem}
+
+\end{document}

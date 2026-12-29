@@ -1,0 +1,16 @@
+{
+  "def:reflect": {
+    "lean_spec": "def affine_reflect (c x : Int) : Int := 2 * c - x",
+    "sanity_checks": [
+      "example : affine_reflect 5 3 = 7 := rfl"
+    ]
+  },
+  "lem:reflect_invol": {
+    "lean_spec": "theorem lem_reflect_invol (c x : Int) : affine_reflect c (affine_reflect c x) = x := by sorry",
+    "sanity_checks": []
+  },
+  "thm:reflect_fixed": {
+    "lean_spec": "theorem thm_reflect_fixed (c x : Int) : (affine_reflect c x = x ↔ x = c) ∧ affine_reflect c x + x = 2 * c := by sorry",
+    "sanity_checks": []
+  }
+}

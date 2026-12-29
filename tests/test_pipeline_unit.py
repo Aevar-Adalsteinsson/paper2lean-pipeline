@@ -5338,6 +5338,153 @@ class GoldenLibraryTests(unittest.TestCase):
             )
             self.assertTrue(any("DISALLOWED_MANIFEST_PATH_COPY" in e for e in _validate_lake_manifest_json(ws)))
 
+    def test_bm25_mathlib_indexer_to_additive_and_benchmark_harness(self) -> None:
+        from unittest import mock
+        from paper2lean import cli
+        from paper2lean.benchmark import load_benchmark_manifest, run_benchmark_suite
+        from paper2lean.models import VerificationReport
+        from paper2lean.retrieval import (
+            LocalLibraryIndex,
+            _search_local_library,
+            build_lean_library_index,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # 1. Namespace-aware Lean library indexing + `@[to_additive]` alias + `.json.gz` round-trip
+            mathlib_root = t / "mathlib"
+            exp_file = mathlib_root / "Mathlib" / "Analysis" / "Complex" / "Exponential.lean"
+            exp_file.parent.mkdir(parents=True)
+            exp_file.write_text(
+                "/- Block comment\n  /- nested comment with theorem fake_decl : True := trivial -/\n-/\n"
+                "namespace Real\n"
+                "-- line comment: theorem fake_line : True := trivial\n"
+                "theorem exp_pos (x : Real) : 0 < Real.exp x := by sorry\n"
+                "private theorem secret_helper : True := trivial\n"
+                "theorem exp_nonneg (x : Real) : 0 ≤ Real.exp x := by trivial\n"
+                "end Real\n",
+                encoding="utf-8",
+            )
+            finset_file = mathlib_root / "Mathlib" / "Algebra" / "Order" / "Finset.lean"
+            finset_file.parent.mkdir(parents=True)
+            finset_file.write_text(
+                "namespace Finset\n"
+                "@[to_additive sum_nonneg]\n"
+                "theorem one_le_prod' (f : Nat → Nat) : True := trivial\n"
+                "end Finset\n",
+                encoding="utf-8",
+            )
+            # Add 12 noisy filler decls so BM25+ IDF activates (`N >= 10`)
+            noise_file = mathlib_root / "Mathlib" / "Data" / "Noise.lean"
+            noise_file.parent.mkdir(parents=True)
+            noise_file.write_text(
+                "\n".join(
+                    f"theorem helper_lemma_{i} (x : Real) : x = x := rfl" for i in range(12)
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            idx_gz = t / "mathlib_idx.json.gz"
+            rc_idx = cli.main(["index", str(mathlib_root), "--out", str(idx_gz), "--name", "mathlib"])
+            self.assertEqual(rc_idx, 0)
+            self.assertTrue(idx_gz.is_file())
+
+            entries = build_lean_library_index(mathlib_root, library_name="mathlib")
+            names = {e["name"] for e in entries}
+            self.assertIn("Real.exp_pos", names)
+            self.assertIn("Real.exp_nonneg", names)
+            self.assertIn("Finset.one_le_prod'", names)
+            self.assertIn("Finset.sum_nonneg", names)
+            self.assertNotIn("Real.secret_helper", names)
+            self.assertNotIn("fake_decl", names)
+            self.assertNotIn("fake_line", names)
+
+            # `exp_pos` has `sorry` -> `axioms_clean = False`; `exp_nonneg` & `sum_nonneg` are clean
+            by_name = {e["name"]: e for e in entries}
+            self.assertFalse(by_name["Real.exp_pos"]["axioms_clean"])
+            self.assertTrue(by_name["Real.exp_nonneg"]["axioms_clean"])
+            self.assertEqual(by_name["Real.exp_nonneg"]["module_name"], "Mathlib.Analysis.Complex.Exponential")
+            self.assertEqual(by_name["Finset.sum_nonneg"]["module_name"], "Mathlib.Algebra.Order.Finset")
+
+            # BM25+ search over compressed `.json.gz` ranks exact match #1
+            hits_sum = _search_local_library("Finset.sum_nonneg", "mathlib", idx_gz)
+            self.assertTrue(hits_sum)
+            self.assertEqual(hits_sum[0].declaration_name, "Finset.sum_nonneg")
+            self.assertEqual(hits_sum[0].module_name, "Mathlib.Algebra.Order.Finset")
+            self.assertGreaterEqual(hits_sum[0].score, 0.95)
+
+            # 2. Benchmark manifest loading, filtering, scoreboard JSON/Markdown generation, and CLI
+            repo_manifest = Path(__file__).resolve().parent.parent / "benchmarks" / "manifest.json"
+            tasks = load_benchmark_manifest(repo_manifest)
+            self.assertEqual(len(tasks), 4)
+            self.assertEqual({tk.field for tk in tasks}, {"number_theory", "combinatorics", "algebra", "analysis"})
+
+            fake_ver = VerificationReport(
+                accepted=True,
+                sandboxed=False,
+                build_ok=True,
+                comparator_ok=True,
+                check_ok=True,
+                static_audit_ok=True,
+                axioms_used=["propext"],
+            )
+
+            def _fake_prove_dag(dag, *args, **kwargs):
+                outcomes = {}
+                for nid in dag.topological_order:
+                    nd = dag.nodes[nid]
+                    if nd.kind not in {NodeKind.DEFINITION, NodeKind.ASSUMPTION}:
+                        nd.lean_proof = nd.lean_spec.replace(":= by sorry", ":= by omega")
+                        nd.status = NodeStatus.PROVED
+                        nd.proved_by_tier = "Tier0:omega"
+                        nd.proof_lines_before_min = 4
+                        nd.proof_lines_after_min = 2
+                        outcomes[nid] = "PROVED (Tier0:omega)"
+                return outcomes
+
+            bench_out = t / "bench_out"
+            with (
+                mock.patch("paper2lean.orchestrator.prove_dag", side_effect=_fake_prove_dag),
+                mock.patch("paper2lean.orchestrator.verify_lean_project", return_value=fake_ver),
+            ):
+                rep = run_benchmark_suite(
+                    repo_manifest,
+                    bench_out,
+                    PipelineConfig(enable_lean_explore=False, enable_spec_refactor=False),
+                    mode="oracle",
+                    task_filter="combinatorics",
+                )
+            self.assertEqual(len(rep.tasks), 1)
+            self.assertEqual(rep.passed_count, 1)
+            self.assertEqual(rep.tasks[0].proved_tier0, 2)
+            self.assertEqual(rep.tasks[0].compression_pct, 50.0)
+            self.assertTrue(rep.json_report_path.is_file())
+            self.assertTrue(rep.markdown_report_path.is_file())
+            md_txt = rep.markdown_report_path.read_text(encoding="utf-8")
+            self.assertIn("co_pigeonhole_sum", md_txt)
+            self.assertIn("Breakdown by Mathematical Field", md_txt)
+
+            # CLI `paper2lean benchmark` returns 0 when all filtered tasks pass
+            bench_cli_out = t / "bench_cli_out"
+            with (
+                mock.patch("paper2lean.orchestrator.prove_dag", side_effect=_fake_prove_dag),
+                mock.patch("paper2lean.orchestrator.verify_lean_project", return_value=fake_ver),
+            ):
+                rc_b = cli.main(
+                    [
+                        "benchmark",
+                        str(repo_manifest),
+                        "--out",
+                        str(bench_cli_out),
+                        "--mode",
+                        "oracle",
+                        "--filter",
+                        "algebra",
+                    ]
+                )
+            self.assertEqual(rc_b, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

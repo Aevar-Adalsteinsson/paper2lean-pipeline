@@ -1,0 +1,42 @@
+{
+  "name": "paper2lean-multifield-v1",
+  "description": "Curated 4-field formalization benchmark suite covering Number Theory, Combinatorics, Algebra, and Analysis/Probability.",
+  "tasks": [
+    {
+      "id": "nt_divisibility",
+      "field": "number_theory",
+      "title": "Linear Combination Divisibility & Even Square Parity",
+      "tex": "papers/nt_divisibility.tex",
+      "specs": "specs/nt_divisibility.json",
+      "use_mathlib": false,
+      "tags": ["core", "number_theory", "divisibility"]
+    },
+    {
+      "id": "co_pigeonhole_sum",
+      "field": "combinatorics",
+      "title": "Discrete Averaging & Finite Pigeonhole Lower Bounds",
+      "tex": "papers/co_pigeonhole_sum.tex",
+      "specs": "specs/co_pigeonhole_sum.json",
+      "use_mathlib": false,
+      "tags": ["core", "combinatorics", "pigeonhole"]
+    },
+    {
+      "id": "al_monoid_involution",
+      "field": "algebra",
+      "title": "Affine Reflection Involutions and Fixed-Point Projection",
+      "tex": "papers/al_monoid_involution.tex",
+      "specs": "specs/al_monoid_involution.json",
+      "use_mathlib": false,
+      "tags": ["core", "algebra", "involution"]
+    },
+    {
+      "id": "an_convex_averaging",
+      "field": "analysis",
+      "title": "Pairwise Averaging Energy Identity & Dirichlet Contraction",
+      "tex": "papers/an_convex_averaging.tex",
+      "specs": "specs/an_convex_averaging.json",
+      "use_mathlib": false,
+      "tags": ["core", "analysis", "averaging", "minimization"]
+    }
+  ]
+}

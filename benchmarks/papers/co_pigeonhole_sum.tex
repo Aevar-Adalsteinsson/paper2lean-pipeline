@@ -1,0 +1,17 @@
+\documentclass{article}
+\title{Discrete Averaging and Finite Pigeonhole Lower Bounds}
+\begin{document}
+
+\begin{definition}[Triple Sum]\label{def:triple_sum}
+For integers $x, y, z \in \mathbb{Z}$, define their sum $S(x, y, z) = x + y + z$.
+\end{definition}
+
+\begin{lemma}[Two-Element Pigeonhole Bound]\label{lem:pigeonhole_two}
+If $a + b \ge 2 t$ for integers $a, b, t$, then $a \ge t$ or $b \ge t$.
+\end{lemma}
+
+\begin{theorem}[Three-Element Averaging Principle]\label{thm:pigeonhole_three}
+If the triple sum $S(x, y, z)$ from Definition~\ref{def:triple_sum} satisfies $S(x, y, z) \ge 3 t$, then at least one of $x, y, z$ is at least $t$ (cf.\ Lemma~\ref{lem:pigeonhole_two}).
+\end{theorem}
+
+\end{document}

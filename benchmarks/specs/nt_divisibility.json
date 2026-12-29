@@ -1,0 +1,23 @@
+{
+  "def:int_div": {
+    "lean_spec": "def int_div (d n : Int) : Prop := ∃ k : Int, n = d * k",
+    "sanity_checks": [
+      "example : int_div 3 12 := ⟨4, rfl⟩",
+      "example : ¬ int_div 2 3 := by intro ⟨k, hk⟩; omega"
+    ]
+  },
+  "lem:div_lincomb": {
+    "lean_spec": "theorem lem_div_lincomb (d a b u v : Int) (ha : int_div d a) (hb : int_div d b) : int_div d (u * a + v * b) := by sorry",
+    "lean_proof": "theorem lem_div_lincomb (d a b u v : Int) (ha : int_div d a) (hb : int_div d b) : int_div d (u * a + v * b) := by\n  rcases ha with ⟨ka, rfl⟩\n  rcases hb with ⟨kb, rfl⟩\n  refine ⟨u * ka + v * kb, ?_⟩\n  grind",
+    "sanity_checks": [
+      "example : ∃ d a b : Int, int_div d a ∧ int_div d b := ⟨2, 4, 6, ⟨2, rfl⟩, ⟨3, rfl⟩⟩"
+    ]
+  },
+  "thm:even_sq_four": {
+    "lean_spec": "theorem thm_even_sq_four (n m : Int) (hn : int_div 2 n) : int_div 4 (n * n + 4 * m) := by sorry",
+    "lean_proof": "theorem thm_even_sq_four (n m : Int) (hn : int_div 2 n) : int_div 4 (n * n + 4 * m) := by\n  rcases hn with ⟨k, rfl⟩\n  refine ⟨k * k + m, ?_⟩\n  grind",
+    "sanity_checks": [
+      "example : ∃ n : Int, int_div 2 n := ⟨6, ⟨3, rfl⟩⟩"
+    ]
+  }
+}

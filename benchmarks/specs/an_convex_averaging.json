@@ -1,0 +1,18 @@
+{
+  "def:pair_energy": {
+    "lean_spec": "def pair_energy (x y : Int) : Int := x * x + y * y",
+    "sanity_checks": [
+      "example : pair_energy 3 4 = 25 := rfl"
+    ]
+  },
+  "lem:parallelogram_drop": {
+    "lean_spec": "theorem lem_parallelogram_drop (x y : Int) : 2 * pair_energy x y - (x + y) * (x + y) = (x - y) * (x - y) := by sorry",
+    "lean_proof": "theorem lem_parallelogram_drop (x y : Int) : 2 * pair_energy x y - (x + y) * (x + y) = (x - y) * (x - y) := by\n  have unused_check : (0 : Int) = 0 := rfl\n  have unused_copy : x = x := rfl\n  dsimp [pair_energy]\n  grind",
+    "sanity_checks": []
+  },
+  "thm:energy_contraction": {
+    "lean_spec": "theorem thm_energy_contraction (x y : Int) : (x + y) * (x + y) ≤ 2 * pair_energy x y := by sorry",
+    "lean_proof": "theorem thm_energy_contraction (x y : Int) : (x + y) * (x + y) ≤ 2 * pair_energy x y := by\n  have hsq : 0 ≤ (x - y) * (x - y) := by\n    rcases Int.le_total 0 (x - y) with h | h\n    · exact Int.mul_nonneg h h\n    · exact Int.mul_nonneg_of_nonpos_of_nonpos h h\n  have hdrop := lem_parallelogram_drop x y\n  omega",
+    "sanity_checks": []
+  }
+}
