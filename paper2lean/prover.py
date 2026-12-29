@@ -17,7 +17,9 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+import threading
 from typing import Callable
 import urllib.error
 import urllib.parse
@@ -48,6 +50,7 @@ from .verifier import (
     _maybe_sandbox_cmd,
     _resolve_bwrap_binary,
     _resolve_cli_executable,
+    _resolve_toolchain_bin_dir,
     _run_subprocess,
     _validate_workspace_lake_config,
     _workspace_declares_mathlib_transitively,
@@ -56,6 +59,113 @@ from .verifier import (
 )
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
+_WORKSPACE_LEAN_ENV_LOCK = threading.Lock()
+_WORKSPACE_LEAN_ENV_CACHE: dict[tuple[str, int, int, int, int, str], tuple[Path, str, str]] = {}
+
+
+def _stat_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _build_lean_probe_cmd_and_env(
+    project_dir: Path,
+    config: PipelineConfig,
+    rel_probe: Path,
+    *,
+    use_bwrap: bool,
+) -> tuple[list[str], dict[str, str] | None]:
+    """Build a Lean probe command, bypassing `elan`/`lake` startup overhead when `Specs.Defs` is built.
+
+    Falls back to `_lake_cmd(config, "lean", ...)` whenever `subprocess.run` is mocked, `Specs.Defs`
+    has not been built yet, or `LEAN_PATH` resolution fails.
+    """
+    is_mocked = subprocess.run is not _ORIG_SUBPROCESS_RUN
+    if not is_mocked:
+        defs_olean = project_dir / ".lake" / "build" / "lib" / "lean" / "Specs" / "Defs.olean"
+        defs_mtime = _stat_mtime_ns(defs_olean)
+        if defs_mtime > 0:
+            cache_key = (
+                str(project_dir),
+                _stat_mtime_ns(project_dir / "lakefile.toml"),
+                _stat_mtime_ns(project_dir / "lakefile.lean"),
+                _stat_mtime_ns(project_dir / "lake-manifest.json"),
+                defs_mtime,
+                config.lean_toolchain,
+            )
+            with _WORKSPACE_LEAN_ENV_LOCK:
+                cached = _WORKSPACE_LEAN_ENV_CACHE.get(cache_key)
+            if cached is None:
+                bin_dir = _resolve_toolchain_bin_dir(config, project_dir)
+                if bin_dir is not None:
+                    lean_exe = bin_dir / ("lean.exe" if os.name == "nt" else "lean")
+                    try:
+                        lean_res = lean_exe.resolve()
+                        outside_proj = lean_res != project_dir and not lean_res.is_relative_to(project_dir)
+                    except OSError:
+                        outside_proj = False
+                    if lean_exe.is_file() and not is_symlink_or_junction(lean_exe) and outside_proj:
+                        probe_env_cmd = _maybe_sandbox_cmd(
+                            _lake_cmd(
+                                config,
+                                "env",
+                                sys.executable,
+                                "-c",
+                                "import json, os; print(json.dumps({'p': os.environ.get('LEAN_PATH', ''), 's': os.environ.get('LEAN_SRC_PATH', '')}))",
+                                forbidden_root=project_dir,
+                            ),
+                            project_dir,
+                            use_bwrap=use_bwrap,
+                        )
+                        rc_e, out_e, _err_e = _run_subprocess(probe_env_cmd, project_dir, timeout=30)
+                        if rc_e == 0:
+                            for ln in reversed(out_e.splitlines()):
+                                ln = ln.strip()
+                                if ln.startswith("{") and ln.endswith("}"):
+                                    try:
+                                        payload = json.loads(ln)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    lp = payload.get("p", "")
+                                    sp = payload.get("s", "")
+                                    if isinstance(lp, str) and lp:
+                                        cached = (lean_exe, lp, sp if isinstance(sp, str) else "")
+                                        with _WORKSPACE_LEAN_ENV_LOCK:
+                                            _WORKSPACE_LEAN_ENV_CACHE[cache_key] = cached
+                                    break
+            if cached is not None:
+                lean_exe, lp, sp = cached
+                env = os.environ.copy()
+                env["LEAN_PATH"] = lp
+                if sp:
+                    env["LEAN_SRC_PATH"] = sp
+                bin_str = str(lean_exe.parent)
+                cur_path = env.get("PATH", "")
+                if cur_path:
+                    env["PATH"] = f"{bin_str}{os.pathsep}{cur_path}"
+                else:
+                    env["PATH"] = bin_str
+                cmd = _maybe_sandbox_cmd(
+                    [str(lean_exe), str(rel_probe)],
+                    project_dir,
+                    use_bwrap=use_bwrap,
+                )
+                return cmd, env
+
+    cmd = _maybe_sandbox_cmd(
+        _lake_cmd(
+            config,
+            "lean",
+            str(rel_probe),
+            forbidden_root=project_dir,
+            allow_mock_fallback=is_mocked,
+        ),
+        project_dir,
+        use_bwrap=use_bwrap,
+    )
+    return cmd, None
 
 
 def _exec_subprocess(
@@ -63,27 +173,30 @@ def _exec_subprocess(
     cwd: Path,
     timeout: int,
     stdin_text: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     """Run via `_run_subprocess` (process-tree cleanup), preserving `mock.patch('subprocess.run')`."""
     if subprocess.run is not _ORIG_SUBPROCESS_RUN:
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=cwd,
-                input=stdin_text,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
-            )
+            kwargs: dict = {
+                "cwd": cwd,
+                "input": stdin_text,
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": timeout,
+                "check": False,
+            }
+            if env is not None:
+                kwargs["env"] = env
+            proc = subprocess.run(cmd, **kwargs)
             return proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired:
             return 124, "", f"Command timed out after {timeout}s"
         except OSError as exc:
             return 127, "", f"Failed to execute command: {exc}"
-    return _run_subprocess(cmd, cwd, timeout=timeout, stdin_text=stdin_text)
+    return _run_subprocess(cmd, cwd, timeout=timeout, stdin_text=stdin_text, env=env)
 
 
 class WorkspaceTamperError(RuntimeError):
@@ -239,20 +352,17 @@ def _check_lean_snippet(
 
     try:
         rel_probe = tmp_path.relative_to(project_dir)
-        cmd = _maybe_sandbox_cmd(
-            _lake_cmd(
-                config,
-                "lean",
-                str(rel_probe),
-                forbidden_root=project_dir,
-                allow_mock_fallback=(subprocess.run is not _ORIG_SUBPROCESS_RUN),
-            ),
+        cmd, probe_env = _build_lean_probe_cmd_and_env(
             project_dir,
+            config,
+            rel_probe,
             use_bwrap=(has_bwrap and config.require_sandbox),
         )
         uses_mathlib = config.use_mathlib or _workspace_declares_mathlib_transitively(project_dir)
         eff_timeout = max(timeout_s, max(90, config.tier0_timeout_seconds * 2)) if uses_mathlib else timeout_s
-        rc, stdout_str, stderr_str = _exec_subprocess(cmd, project_dir, timeout=eff_timeout)
+        rc, stdout_str, stderr_str = _exec_subprocess(
+            cmd, project_dir, timeout=eff_timeout, env=probe_env
+        )
         diag = (stderr_str + "\n" + stdout_str).strip()
         if rc == 124:
             return False, f"Lean elaboration timed out after {eff_timeout}s"
@@ -381,18 +491,15 @@ def _batch_screen_tier0(
     try:
         rel_probe = tmp_path.relative_to(project_dir)
         batch_timeout = max(config.tier0_timeout_seconds, min(60, config.tier0_timeout_seconds * 2))
-        cmd = _maybe_sandbox_cmd(
-            _lake_cmd(
-                config,
-                "lean",
-                str(rel_probe),
-                forbidden_root=project_dir,
-                allow_mock_fallback=(subprocess.run is not _ORIG_SUBPROCESS_RUN),
-            ),
+        cmd, probe_env = _build_lean_probe_cmd_and_env(
             project_dir,
+            config,
+            rel_probe,
             use_bwrap=(has_bwrap and config.require_sandbox),
         )
-        rc, stdout_str, _stderr_str = _exec_subprocess(cmd, project_dir, timeout=batch_timeout)
+        rc, stdout_str, _stderr_str = _exec_subprocess(
+            cmd, project_dir, timeout=batch_timeout, env=probe_env
+        )
         if rc in {124, 127}:
             return None, ""
         permitted_set = set(config.permitted_axioms)
@@ -1521,18 +1628,15 @@ def _probe_unused_tactic_lines(
     try:
         uses_mathlib = config.use_mathlib or _workspace_declares_mathlib_transitively(project_dir)
         eff_timeout = max(timeout_s, 90) if uses_mathlib else timeout_s
-        cmd = _maybe_sandbox_cmd(
-            _lake_cmd(
-                config,
-                "lean",
-                str(tmp_path.relative_to(project_dir)),
-                forbidden_root=project_dir,
-                allow_mock_fallback=(subprocess.run is not _ORIG_SUBPROCESS_RUN),
-            ),
+        cmd, probe_env = _build_lean_probe_cmd_and_env(
             project_dir,
+            config,
+            tmp_path.relative_to(project_dir),
             use_bwrap=(has_bwrap and config.require_sandbox),
         )
-        rc, stdout_str, stderr_str = _exec_subprocess(cmd, project_dir, timeout=eff_timeout)
+        rc, stdout_str, stderr_str = _exec_subprocess(
+            cmd, project_dir, timeout=eff_timeout, env=probe_env
+        )
         if rc in {124, 127}:
             return set(), ""
         flagged: set[int] = set()
@@ -1631,9 +1735,6 @@ def minimize_lean_proof(
                     )
 
     # 2. Lean `unusedTactic` / `unusedVariables` linter + bounded bottom-up line pruning
-    flagged_lines, linter_hints = _probe_unused_tactic_lines(
-        project_dir, config, prior_declarations, best
-    )
     decl_lines = best.splitlines()
     # Locate the `:= by` line so we only prune lines inside the tactic block
     by_line_idx = -1
@@ -1642,7 +1743,23 @@ def minimize_lean_proof(
             by_line_idx = i
             break
 
-    if by_line_idx != -1 and len(decl_lines) - (by_line_idx + 1) >= 2:
+    can_prune_lines = by_line_idx != -1 and len(decl_lines) - (by_line_idx + 1) >= 2
+    will_run_llm_golf = (
+        config.enable_llm_proof_golf
+        and backend is not None
+        and backend.name != "symbolic_only"
+        and node is not None
+        and dag is not None
+        and _count_proof_body_lines(best) >= config.proof_golf_min_lines
+    )
+    flagged_lines: set[int] = set()
+    linter_hints = ""
+    if can_prune_lines or will_run_llm_golf:
+        flagged_lines, linter_hints = _probe_unused_tactic_lines(
+            project_dir, config, prior_declarations, best
+        )
+
+    if can_prune_lines:
         # Order candidate indices: linter-flagged lines first, then remaining non-structural lines bottom-up
         body_indices = list(range(by_line_idx + 1, len(decl_lines)))
         prioritized = [i for i in reversed(body_indices) if i in flagged_lines] + [
@@ -1655,9 +1772,38 @@ def minimize_lean_proof(
         # Track deleted original indices so every subsequent `orig_idx` maps accurately into `cur_lines_list`
         cur_lines_list = list(decl_lines)
         deleted_orig: set[int] = set()
+
+        # Fast-path: if the linter flagged 2+ body lines, try deleting ALL of them in one probe first
+        valid_flagged = [
+            i for i in body_indices if i in flagged_lines and cur_lines_list[i].strip()
+        ]
+        if len(valid_flagged) >= 2 and len(cur_lines_list) - len(valid_flagged) > by_line_idx + 1:
+            flagged_set = set(valid_flagged)
+            batch_trial_lines = [
+                ln for idx, ln in enumerate(cur_lines_list) if idx not in flagged_set
+            ]
+            batch_trial_decl = "\n".join(batch_trial_lines)
+            probes_used += 1
+            ok_batch, _ = _check_lean_snippet(
+                project_dir,
+                config,
+                prior_declarations,
+                batch_trial_decl,
+                expected_name=expected_name,
+                expected_head=expected_head,
+                timeout_s=config.tier0_timeout_seconds,
+            )
+            if ok_batch:
+                cur_lines_list = batch_trial_lines
+                deleted_orig.update(flagged_set)
+                best = batch_trial_decl
+                removed_count += len(flagged_set)
+
         for orig_idx in prioritized:
             if probes_used >= max_probes:
                 break
+            if orig_idx in deleted_orig:
+                continue
             cur_idx = orig_idx - sum(1 for d in deleted_orig if d < orig_idx)
             if cur_idx <= by_line_idx or cur_idx >= len(cur_lines_list):
                 continue

@@ -15,6 +15,7 @@ Security architecture (two complementary layers):
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -26,6 +27,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 
@@ -1276,24 +1278,44 @@ def _run_subprocess_bytes(
         return 124, b"", f"Command timed out after {timeout}s".encode("utf-8", errors="replace")
 
 
+_ORIG_SUBPROCESS_RUN_VERIFIER = subprocess.run
+_TOOLCHAIN_BIN_CACHE: dict[str, Path | None] = {}
+_TOOLCHAIN_BIN_LOCK = threading.Lock()
+_COMPARATOR_BUILD_LOCK = threading.Lock()
+_COMPARATOR_BIN_CACHE: dict[str, Path | None] = {}
+
+
 def _resolve_toolchain_bin_dir(config: PipelineConfig, forbidden_root: Path) -> Path | None:
     """Resolve `<lean-sysroot>/bin` for the configured official toolchain (outside `forbidden_root`)."""
     if not is_official_lean_toolchain(config.lean_toolchain):
         return None
-    elan_bin = _resolve_binary_on_explicit_path("elan", forbidden_root)
-    if elan_bin is not None:
-        cmd = [str(elan_bin), "run", config.lean_toolchain, "lean", "--print-prefix"]
-    else:
-        lean_bin = _resolve_binary_on_explicit_path("lean", forbidden_root)
-        if lean_bin is None:
-            return None
-        cmd = [str(lean_bin), "--print-prefix"]
-    rc, out, _err = _run_subprocess(cmd, Path(tempfile.gettempdir()), timeout=30)
-    if rc != 0 or not out.strip():
-        return None
-    prefix_line = out.strip().splitlines()[-1].strip()
-    bin_dir = Path(prefix_line) / "bin"
-    if not bin_dir.is_absolute() or not bin_dir.is_dir():
+    tc_key = f"{config.lean_toolchain}|{os.environ.get('PATH', '')}"
+    cached_hit = False
+    bin_dir: Path | None = None
+    with _TOOLCHAIN_BIN_LOCK:
+        if tc_key in _TOOLCHAIN_BIN_CACHE:
+            cached_hit = True
+            bin_dir = _TOOLCHAIN_BIN_CACHE[tc_key]
+    if not cached_hit:
+        elan_bin = _resolve_binary_on_explicit_path("elan", forbidden_root)
+        if elan_bin is not None:
+            cmd = [str(elan_bin), "run", config.lean_toolchain, "lean", "--print-prefix"]
+        else:
+            lean_bin = _resolve_binary_on_explicit_path("lean", forbidden_root)
+            if lean_bin is None:
+                return None
+            cmd = [str(lean_bin), "--print-prefix"]
+        rc, out, _err = _run_subprocess(cmd, Path(tempfile.gettempdir()), timeout=30)
+        if rc == 0 and out.strip():
+            prefix_line = out.strip().splitlines()[-1].strip()
+            cand = Path(prefix_line) / "bin"
+            if cand.is_absolute() and cand.is_dir():
+                bin_dir = cand
+        with _TOOLCHAIN_BIN_LOCK:
+            if len(_TOOLCHAIN_BIN_CACHE) >= 16:
+                _TOOLCHAIN_BIN_CACHE.clear()
+            _TOOLCHAIN_BIN_CACHE[tc_key] = bin_dir
+    if bin_dir is None or not bin_dir.is_dir():
         return None
     try:
         bin_res = bin_dir.resolve()
@@ -1303,6 +1325,97 @@ def _resolve_toolchain_bin_dir(config: PipelineConfig, forbidden_root: Path) -> 
     if bin_res == forbidden_res or bin_res.is_relative_to(forbidden_res):
         return None
     return bin_res
+
+
+def _get_or_build_comparator_binary(config: PipelineConfig, forbidden_root: Path) -> Path | None:
+    """Compile `_STATIC_NATIVE_COMPARATOR_LEAN` once into a cached standalone native executable per
+    `(lean_toolchain, script_sha256)`, cutting comparator execution from ~21s (`lean --run`) to ~2s.
+
+    Stored under `~/.cache/paper2lean/comparator/` (mounted read-only under Linux `bwrap` `--ro-bind / /`).
+    Returns `None` (falling back cleanly to `lean --run`) if building is unavailable or mocked.
+    """
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN_VERIFIER:
+        return None
+    if not is_official_lean_toolchain(config.lean_toolchain):
+        return None
+
+    key = hashlib.sha256(
+        f"{config.lean_toolchain}\n{_STATIC_NATIVE_COMPARATOR_LEAN}".encode("utf-8")
+    ).hexdigest()[:16]
+    exe_ext = ".exe" if os.name == "nt" else ""
+
+    try:
+        cache_root = Path.home() / ".cache" / "paper2lean" / "comparator"
+        forbidden_res = forbidden_root.resolve()
+    except OSError:
+        return None
+
+    with _COMPARATOR_BUILD_LOCK:
+        cached = _COMPARATOR_BIN_CACHE.get(key)
+        if cached is not None and cached.is_file():
+            try:
+                c_res = cached.resolve()
+                if c_res != forbidden_res and not c_res.is_relative_to(forbidden_res):
+                    return cached
+            except OSError:
+                pass
+
+        try:
+            cache_root.mkdir(parents=True, exist_ok=True)
+            cache_res = cache_root.resolve()
+        except OSError:
+            return None
+        if cache_res == forbidden_res or cache_res.is_relative_to(forbidden_res):
+            return None
+        if is_symlink_or_junction(cache_root):
+            return None
+
+        final_exe = cache_root / f"p2l_cmp_{key}{exe_ext}"
+        if final_exe.is_file() and not is_symlink_or_junction(final_exe):
+            _COMPARATOR_BIN_CACHE[key] = final_exe
+            return final_exe
+
+        tmp_build_dir = Path(tempfile.mkdtemp(prefix=f".p2l_cmp_build_{key}_", dir=cache_root))
+        try:
+            (tmp_build_dir / "lean-toolchain").write_text(
+                f"{config.lean_toolchain.strip()}\n", encoding="utf-8"
+            )
+            (tmp_build_dir / "lakefile.toml").write_text(
+                'name = "p2l_cmp"\n'
+                "[[lean_exe]]\n"
+                'name = "p2l_cmp"\n'
+                'root = "Main"\n'
+                "supportInterpreter = true\n",
+                encoding="utf-8",
+            )
+            (tmp_build_dir / "Main.lean").write_text(
+                _STATIC_NATIVE_COMPARATOR_LEAN, encoding="utf-8"
+            )
+            try:
+                build_cmd = _lake_cmd(config, "build", "p2l_cmp", forbidden_root=forbidden_root)
+            except (FileNotFoundError, ValueError):
+                return None
+            rc, _out, _err = _run_subprocess(build_cmd, tmp_build_dir, timeout=180)
+            built_exe = tmp_build_dir / ".lake" / "build" / "bin" / f"p2l_cmp{exe_ext}"
+            if rc != 0 or not built_exe.is_file() or is_symlink_or_junction(built_exe):
+                return None
+            try:
+                os.replace(built_exe, final_exe)
+            except OSError:
+                if not (final_exe.is_file() and not is_symlink_or_junction(final_exe)):
+                    return None
+            _COMPARATOR_BIN_CACHE[key] = final_exe
+            return final_exe
+        except OSError:
+            return None
+        finally:
+            try:
+                if sys.version_info >= (3, 12):
+                    shutil.rmtree(tmp_build_dir, onexc=_force_remove_readonly)
+                else:
+                    shutil.rmtree(tmp_build_dir, onerror=_force_remove_readonly)
+            except OSError:
+                pass
 
 
 def _resolve_binary_on_explicit_path(
@@ -2567,49 +2680,67 @@ def _fast_scan_pkg_lake_dir(pkg_lake: Path, label_prefix: str) -> list[str]:
     `config`/`cache` subdirectories, precompiled `lakefile.olean*` caches, and shadow `Specs`/`Proofs`
     artifacts inside `<pkg>/.lake/build/lib/lean/`."""
     errs: list[str] = []
-    root_str = str(pkg_lake)
-    stack: list[str] = [root_str]
+    is_nt = os.name == "nt"
+    win_tags = _WIN_REPARSE_LINK_TAGS_VERIFIER
+    # Stack items: (dir_path, is_root, rel_prefix_lower, rel_prefix_orig)
+    stack: list[tuple[str, bool, str, str]] = [(str(pkg_lake), True, "", "")]
     while stack:
-        cur = stack.pop()
+        cur, is_root, rel_l, rel_orig = stack.pop()
+        in_build_lib_lean = rel_l == "build/lib/lean"
         try:
             with os.scandir(cur) as it:
                 for entry in it:
-                    rel = os.path.relpath(entry.path, root_str)
-                    rel_parts_l = [p.lower() for p in Path(rel).parts]
-                    name_l = entry.name.lower()
+                    name = entry.name
+                    name_l = name.lower()
                     try:
                         if entry.is_symlink():
-                            errs.append(f"FORBIDDEN_SYMLINK: `{label_prefix}/{rel}` must not be a symlink.")
+                            rel_s = f"{rel_orig}/{name}" if rel_orig else name
+                            errs.append(f"FORBIDDEN_SYMLINK: `{label_prefix}/{rel_s}` must not be a symlink.")
                             continue
-                        st = entry.stat(follow_symlinks=False)
-                        if os.name == "nt" and getattr(st, "st_reparse_tag", 0) in _WIN_REPARSE_LINK_TAGS_VERIFIER:
-                            errs.append(f"FORBIDDEN_SYMLINK: `{label_prefix}/{rel}` must not be a junction.")
-                            continue
+                        if is_nt:
+                            st = entry.stat(follow_symlinks=False)
+                            if getattr(st, "st_reparse_tag", 0) in win_tags:
+                                rel_s = f"{rel_orig}/{name}" if rel_orig else name
+                                errs.append(f"FORBIDDEN_SYMLINK: `{label_prefix}/{rel_s}` must not be a junction.")
+                                continue
                     except OSError:
-                        errs.append(f"FORBIDDEN_SYMLINK: `{label_prefix}/{rel}` unreadable.")
+                        rel_s = f"{rel_orig}/{name}" if rel_orig else name
+                        errs.append(f"FORBIDDEN_SYMLINK: `{label_prefix}/{rel_s}` unreadable.")
                         continue
                     # Reject any shadow `Specs*` or `Proofs*` build artifacts under `<pkg>/.lake/build/lib/lean/`
-                    if len(rel_parts_l) == 4 and rel_parts_l[:3] == ["build", "lib", "lean"]:
-                        top_art = rel_parts_l[3]
-                        if (
-                            top_art in {"specs", "proofs"}
-                            or top_art.startswith("specs.")
-                            or top_art.startswith("proofs.")
-                        ):
-                            errs.append(
-                                f"UNEXPECTED_PACKAGE_SHADOW_ARTIFACT: shadow artifact `{label_prefix}/{rel}` rejected."
-                            )
-                            continue
-                    if entry.is_dir(follow_symlinks=False):
-                        if cur == root_str and name_l in {"config", "cache"}:
-                            errs.append(
-                                f"UNEXPECTED_LAKE_PACKAGE_DIR: `{label_prefix}/{entry.name}` config/cache dir rejected."
-                            )
-                            continue
-                        stack.append(entry.path)
-                    elif name_l.endswith(".lean") or name_l.startswith("lakefile.olean") or name_l == "package-overrides.json":
+                    if in_build_lib_lean and (
+                        name_l in {"specs", "proofs"}
+                        or name_l.startswith("specs.")
+                        or name_l.startswith("proofs.")
+                    ):
+                        rel_s = f"{rel_orig}/{name}" if rel_orig else name
                         errs.append(
-                            f"UNEXPECTED_LAKE_LEAN_FILE: unexpected file `{label_prefix}/{rel}`."
+                            f"UNEXPECTED_PACKAGE_SHADOW_ARTIFACT: shadow artifact `{label_prefix}/{rel_s}` rejected."
+                        )
+                        continue
+                    try:
+                        is_d = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        rel_s = f"{rel_orig}/{name}" if rel_orig else name
+                        errs.append(f"FORBIDDEN_SYMLINK: `{label_prefix}/{rel_s}` unreadable.")
+                        continue
+                    if is_d:
+                        if is_root and name_l in {"config", "cache"}:
+                            errs.append(
+                                f"UNEXPECTED_LAKE_PACKAGE_DIR: `{label_prefix}/{name}` config/cache dir rejected."
+                            )
+                            continue
+                        next_rel_l = f"{rel_l}/{name_l}" if rel_l else name_l
+                        next_rel_orig = f"{rel_orig}/{name}" if rel_orig else name
+                        stack.append((entry.path, False, next_rel_l, next_rel_orig))
+                    elif (
+                        name_l.endswith(".lean")
+                        or name_l.startswith("lakefile.olean")
+                        or name_l == "package-overrides.json"
+                    ):
+                        rel_s = f"{rel_orig}/{name}" if rel_orig else name
+                        errs.append(
+                            f"UNEXPECTED_LAKE_LEAN_FILE: unexpected file `{label_prefix}/{rel_s}`."
                         )
         except OSError as exc:
             errs.append(f"LAKE_PACKAGE_READ_ERROR: `{label_prefix}`: {exc}")
@@ -2678,67 +2809,65 @@ def _verify_lake_packages_on_disk(
 
     git_bin: Path | None = None
     git_env: dict[str, str] | None = None
-    for entry in entries:
+    if verify_git_checkout:
+        git_bin = _resolve_binary_on_explicit_path("git", forbidden_root=project_dir)
+        git_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() not in _STRIP_GIT_ENV_KEYS
+            and not k.upper().startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+        }
+        git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        git_env["GIT_CONFIG_GLOBAL"] = "NUL" if os.name == "nt" else "/dev/null"
+        git_env["GIT_NO_REPLACE_OBJECTS"] = "1"
+
+    def _verify_one_entry(entry: Path) -> list[str]:
+        p_errs: list[str] = []
         if is_reparse_or_escape(entry, pkgs_dir):
-            errs.append(f"FORBIDDEN_SYMLINK: `.lake/packages/{entry.name}` must not be a symlink/junction.")
-            continue
+            return [f"FORBIDDEN_SYMLINK: `.lake/packages/{entry.name}` must not be a symlink/junction."]
         if not entry.is_dir():
-            errs.append(f"UNEXPECTED_LAKE_PACKAGE_FILE: unexpected file `.lake/packages/{entry.name}`.")
-            continue
+            return [f"UNEXPECTED_LAKE_PACKAGE_FILE: unexpected file `.lake/packages/{entry.name}`."]
         if not allow_unlisted_pending_update and entry.name not in declared_git:
-            errs.append(
+            return [
                 f"UNDECLARED_LAKE_PACKAGE: directory `.lake/packages/{entry.name}` is not a valid declared git package in `lake-manifest.json`."
-            )
-            continue
+            ]
 
         expected_rev, expected_url = declared_git.get(entry.name, ("", ""))
         git_dir = entry / ".git"
         if is_reparse_or_escape(git_dir, entry) or not git_dir.is_dir():
-            errs.append(
+            return [
                 f"UNSAFE_PACKAGE_GIT_DIR: `.lake/packages/{entry.name}/.git` must be a real directory (not missing/symlink/gitdir pointer)."
-            )
-            continue
+            ]
 
         # Fast-mode check stops after structure + symlink check when invoked in inner probe loops
         if not verify_git_checkout:
-            continue
+            return p_errs
 
         # Reject top-level symlinks inside package & symlinks/`.lean`/config/cache/shadow artifacts inside `<pkg>/.lake`
         try:
             for child in sorted(entry.iterdir(), key=lambda p: p.name):
                 if is_reparse_or_escape(child, entry):
-                    errs.append(
+                    p_errs.append(
                         f"FORBIDDEN_SYMLINK: `.lake/packages/{entry.name}/{child.name}` must not be a symlink/junction."
                     )
         except OSError as exc:
-            errs.append(f"LAKE_PACKAGE_READ_ERROR: `{entry.name}`: {exc}")
-            continue
+            p_errs.append(f"LAKE_PACKAGE_READ_ERROR: `{entry.name}`: {exc}")
+            return p_errs
         pkg_lake = entry / ".lake"
         if pkg_lake.exists() and not is_reparse_or_escape(pkg_lake, entry):
-            errs.extend(_fast_scan_pkg_lake_dir(pkg_lake, f".lake/packages/{entry.name}/.lake"))
+            p_errs.extend(_fast_scan_pkg_lake_dir(pkg_lake, f".lake/packages/{entry.name}/.lake"))
 
         # Audit `.git/{config,hooks,info,refs}` with strict positive allowlist BEFORE invoking `git`
         git_meta_errs = _audit_package_git_metadata(entry, entry.name, expected_url)
         if git_meta_errs:
-            errs.extend(git_meta_errs)
-            continue
+            p_errs.extend(git_meta_errs)
+            return p_errs
 
-        if git_bin is None:
-            git_bin = _resolve_binary_on_explicit_path("git", forbidden_root=project_dir)
-            git_env = {
-                k: v
-                for k, v in os.environ.items()
-                if k.upper() not in _STRIP_GIT_ENV_KEYS
-                and not k.upper().startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
-            }
-            git_env["GIT_CONFIG_NOSYSTEM"] = "1"
-            git_env["GIT_CONFIG_GLOBAL"] = "NUL" if os.name == "nt" else "/dev/null"
-            git_env["GIT_NO_REPLACE_OBJECTS"] = "1"
-        if git_bin is None:
-            errs.append(
+        if git_bin is None or git_env is None:
+            p_errs.append(
                 f"PACKAGE_GIT_UNAVAILABLE: `git` not found on explicit PATH to verify `.lake/packages/{entry.name}`."
             )
-            continue
+            return p_errs
 
         git_safe_args = [
             str(git_bin),
@@ -2778,25 +2907,20 @@ def _verify_lake_packages_on_disk(
         actual_rev = out_rev.strip().splitlines()[-1].strip() if out_rev.strip() else ""
         if expected_rev:
             if rc_rev != 0 or actual_rev.lower() != expected_rev.lower():
-                errs.append(
+                p_errs.append(
                     f"PACKAGE_REV_MISMATCH: `.lake/packages/{entry.name}` HEAD ({actual_rev or err_rev.strip()[:80]}) "
                     f"does not match pinned manifest rev {expected_rev}."
                 )
-                continue
+                return p_errs
             target_rev = expected_rev.lower()
         else:
-            # Pre-`lake update` mode (`allow_unlisted_pending_update=True`): `lake-manifest.json`
-            # is absent, so authenticate the package's own `HEAD` commit, Merkle tree, root Lake
-            # config blobs, index flags, and clean worktree before running unsandboxed `lake update`.
             if rc_rev != 0 or not _GIT_REV_SHA_RE.fullmatch(actual_rev):
-                errs.append(
+                p_errs.append(
                     f"PACKAGE_REV_INVALID: `.lake/packages/{entry.name}` HEAD ({actual_rev or err_rev.strip()[:80]}) is not a valid 40-hex commit SHA."
                 )
-                continue
+                return p_errs
             target_rev = actual_rev.lower()
 
-        # Cryptographically verify commit OID, root tree OID, and root Lake config blob SHA-1s on disk
-        # (defeats forged packfile `.idx` -> `.pack` mappings & forged `.git/index` stat-caches)
         rc_cm, commit_bytes, err_cm = _run_subprocess_bytes(
             [*git_safe_args, "cat-file", "commit", target_rev],
             Path(tempfile.gettempdir()),
@@ -2804,42 +2928,42 @@ def _verify_lake_packages_on_disk(
             env=git_env,
         )
         if rc_cm != 0:
-            errs.append(
+            p_errs.append(
                 f"PACKAGE_OBJECT_ERROR: `git cat-file commit` failed on `.lake/packages/{entry.name}`: {err_cm.decode('utf-8', errors='replace').strip()[:120]}"
             )
-            continue
+            return p_errs
         commit_sha = hashlib.sha1(
             f"commit {len(commit_bytes)}\x00".encode("ascii") + commit_bytes
         ).hexdigest()
         if commit_sha != target_rev:
-            errs.append(
+            p_errs.append(
                 f"PACKAGE_COMMIT_SHA_MISMATCH: `.lake/packages/{entry.name}` commit object hashes to {commit_sha} != {target_rev}."
             )
-            continue
+            return p_errs
         tree_m = re.match(r"^tree ([0-9a-f]{40})\n", commit_bytes.decode("utf-8", errors="replace"))
         if not tree_m:
-            errs.append(f"PACKAGE_COMMIT_MALFORMED: `.lake/packages/{entry.name}` HEAD commit missing tree header.")
-            continue
+            p_errs.append(f"PACKAGE_COMMIT_MALFORMED: `.lake/packages/{entry.name}` HEAD commit missing tree header.")
+            return p_errs
         root_tree_sha = tree_m.group(1)
         root_entries, expected_blobs, tree_errs = _collect_verified_git_tree_blobs(
             git_safe_args, git_env, entry.name, root_tree_sha, pkg_dir=entry
         )
         if tree_errs:
-            errs.extend(tree_errs)
-            continue
+            p_errs.extend(tree_errs)
+            return p_errs
         for cfg_name in _GIT_VERIFY_ROOT_CONFIG_FILES:
             if cfg_name in root_entries:
                 _mode, exp_blob_sha = root_entries[cfg_name]
                 disk_cfg = entry / cfg_name
                 if is_reparse_or_escape(disk_cfg, entry) or not disk_cfg.is_file():
-                    errs.append(
+                    p_errs.append(
                         f"PACKAGE_CONFIG_BLOB_MISSING: `.lake/packages/{entry.name}/{cfg_name}` missing or symlink."
                     )
                     continue
                 try:
                     disk_bytes = disk_cfg.read_bytes()
                 except OSError as exc:
-                    errs.append(f"PACKAGE_CONFIG_READ_ERROR: `.lake/packages/{entry.name}/{cfg_name}`: {exc}")
+                    p_errs.append(f"PACKAGE_CONFIG_READ_ERROR: `.lake/packages/{entry.name}/{cfg_name}`: {exc}")
                     continue
                 got_blob_sha = hashlib.sha1(
                     f"blob {len(disk_bytes)}\x00".encode("ascii") + disk_bytes
@@ -2850,11 +2974,10 @@ def _verify_lake_packages_on_disk(
                         f"blob {len(lf_bytes)}\x00".encode("ascii") + lf_bytes
                     ).hexdigest()
                 if got_blob_sha != exp_blob_sha:
-                    errs.append(
+                    p_errs.append(
                         f"PACKAGE_CONFIG_BLOB_MISMATCH: `.lake/packages/{entry.name}/{cfg_name}` SHA-1 {got_blob_sha} != tree blob {exp_blob_sha}."
                     )
 
-        # Reject `--assume-unchanged` / `--skip-worktree` index flags on the real `.git/index`
         rc_ls, out_ls, err_ls = _run_subprocess(
             [*git_safe_args, "ls-files", "-v"],
             Path(tempfile.gettempdir()),
@@ -2862,20 +2985,17 @@ def _verify_lake_packages_on_disk(
             env=git_env,
         )
         if rc_ls != 0:
-            errs.append(
+            p_errs.append(
                 f"PACKAGE_INDEX_READ_ERROR: `git ls-files -v` failed on `.lake/packages/{entry.name}`: {err_ls.strip()[:120]}"
             )
-            continue
+            return p_errs
         bad_idx_line = next((ln for ln in out_ls.splitlines() if ln and not ln.startswith("H ")), "")
         if bad_idx_line:
-            errs.append(
+            p_errs.append(
                 f"PACKAGE_INDEX_FLAG_TAMPERED: `.lake/packages/{entry.name}` contains non-normal index entry `{bad_idx_line[:100]}`."
             )
-            continue
+            return p_errs
 
-        # Build a fresh temporary index (`read-tree HEAD`) with zeroed stat-cache entries,
-        # verify its exact `(path -> blob OID)` stage table matches our cryptographically
-        # authenticated Merkle tree, and run `git status` so every tracked file on disk is hashed!
         with tempfile.TemporaryDirectory(prefix="p2l_gitidx_") as tmp_idx_dir:
             tmp_idx_env = dict(git_env)
             tmp_idx_env["GIT_INDEX_FILE"] = str(Path(tmp_idx_dir) / "index")
@@ -2886,10 +3006,10 @@ def _verify_lake_packages_on_disk(
                 env=tmp_idx_env,
             )
             if rc_rt != 0:
-                errs.append(
+                p_errs.append(
                     f"PACKAGE_INDEX_BUILD_ERROR: `git read-tree` failed on `.lake/packages/{entry.name}`: {err_rt.strip()[:120]}"
                 )
-                continue
+                return p_errs
             rc_stg, out_stg_b, err_stg_b = _run_subprocess_bytes(
                 [*git_safe_args, "ls-files", "--stage", "-z"],
                 Path(tempfile.gettempdir()),
@@ -2897,10 +3017,10 @@ def _verify_lake_packages_on_disk(
                 env=tmp_idx_env,
             )
             if rc_stg != 0:
-                errs.append(
+                p_errs.append(
                     f"PACKAGE_INDEX_STAGE_ERROR: `git ls-files --stage` failed on `.lake/packages/{entry.name}`: {err_stg_b.decode('utf-8', errors='replace').strip()[:120]}"
                 )
-                continue
+                return p_errs
             index_blobs: dict[str, tuple[str, str]] = {}
             stage_bad = False
             for rec in out_stg_b.split(b"\x00"):
@@ -2920,10 +3040,10 @@ def _verify_lake_packages_on_disk(
                     break
                 index_blobs[path_s] = (meta_parts[0], meta_parts[1].lower())
             if stage_bad or index_blobs != expected_blobs:
-                errs.append(
+                p_errs.append(
                     f"PACKAGE_INDEX_TREE_MISMATCH: `.lake/packages/{entry.name}` read-tree index does not match cryptographically verified Merkle tree for `{target_rev}`."
                 )
-                continue
+                return p_errs
             rc_st, out_st, err_st = _run_subprocess(
                 [*git_safe_args, "status", "--porcelain", "--untracked-files=all", "--ignored=matching"],
                 Path(tempfile.gettempdir()),
@@ -2931,10 +3051,10 @@ def _verify_lake_packages_on_disk(
                 env=tmp_idx_env,
             )
         if rc_st != 0:
-            errs.append(
+            p_errs.append(
                 f"PACKAGE_WORKTREE_DIRTY: `git status` failed on `.lake/packages/{entry.name}`: {err_st.strip()[:120]}"
             )
-            continue
+            return p_errs
         for raw_st_ln in out_st.splitlines():
             if not raw_st_ln:
                 continue
@@ -2950,15 +3070,25 @@ def _verify_lake_packages_on_disk(
                     and ign_path.is_file()
                 ):
                     continue
-                errs.append(
+                p_errs.append(
                     f"UNEXPECTED_PACKAGE_IGNORED_FILE: `.lake/packages/{entry.name}` contains ignored path `{ign_rel}`."
                 )
                 break
             else:
-                errs.append(
+                p_errs.append(
                     f"PACKAGE_WORKTREE_DIRTY: `.lake/packages/{entry.name}` has modified/untracked files ({raw_st_ln[:120]})."
                 )
                 break
+        return p_errs
+
+    if verify_git_checkout and len(entries) > 1:
+        max_w = min(len(entries), max(2, os.cpu_count() or 2), 6)
+        with ThreadPoolExecutor(max_workers=max_w) as pool:
+            for sub_errs in pool.map(_verify_one_entry, entries):
+                errs.extend(sub_errs)
+    else:
+        for entry in entries:
+            errs.extend(_verify_one_entry(entry))
     return errs
 
 
@@ -3220,36 +3350,47 @@ def _verify_sanity_module(
         lc_args.append("--fresh")
     lc_args.append("Specs.Sanity")
     try:
-        lc_cmd = _lake_cmd(config, *lc_args, forbidden_root=project_dir)
-    except FileNotFoundError as exc:
-        return [str(exc)]
-    rc, out, err = _run_subprocess(
-        _maybe_sandbox_cmd(lc_cmd, project_dir, use_bwrap=use_bwrap, ro_lake=True),
-        project_dir,
-        timeout=300,
-    )
-    if rc != 0:
-        errs.append(f"{checker_exe} failed on Specs.Sanity (rc={rc}): {(err or out).strip()[:800]}")
-    try:
-        script_path = _write_comparator_script(project_dir)
-        san_cmd = _lake_cmd(
-            config,
-            "env",
-            str(lean_path),
-            "--run",
-            str(script_path),
-            str(project_dir / "comparator.json"),
-            "--sanity-only",
-            forbidden_root=project_dir,
+        lc_cmd = _maybe_sandbox_cmd(
+            _lake_cmd(config, *lc_args, forbidden_root=project_dir),
+            project_dir,
+            use_bwrap=use_bwrap,
+            ro_lake=True,
         )
+        cmp_bin = _get_or_build_comparator_binary(config, project_dir)
+        if cmp_bin is not None:
+            san_base = _lake_cmd(
+                config,
+                "env",
+                str(cmp_bin),
+                str(project_dir / "comparator.json"),
+                "--sanity-only",
+                forbidden_root=project_dir,
+            )
+        else:
+            script_path = _write_comparator_script(project_dir)
+            san_base = _lake_cmd(
+                config,
+                "env",
+                str(lean_path),
+                "--run",
+                str(script_path),
+                str(project_dir / "comparator.json"),
+                "--sanity-only",
+                forbidden_root=project_dir,
+            )
+        san_cmd = _maybe_sandbox_cmd(san_base, project_dir, use_bwrap=use_bwrap, ro_lake=True)
     except (ValueError, FileNotFoundError) as exc:
         errs.append(str(exc))
         return errs
-    rc2, out2, err2 = _run_subprocess(
-        _maybe_sandbox_cmd(san_cmd, project_dir, use_bwrap=use_bwrap, ro_lake=True),
-        project_dir,
-        timeout=180,
-    )
+
+    # Run `leanchecker Specs.Sanity` and `--sanity-only` comparator concurrently (both read-only)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_lc = pool.submit(_run_subprocess, lc_cmd, project_dir, 300)
+        f_san = pool.submit(_run_subprocess, san_cmd, project_dir, 180)
+        rc, out, err = f_lc.result()
+        rc2, out2, err2 = f_san.result()
+    if rc != 0:
+        errs.append(f"{checker_exe} failed on Specs.Sanity (rc={rc}): {(err or out).strip()[:800]}")
     if rc2 != 0 or "SANITY_OK" not in out2:
         errs.append(f"Specs.Sanity axiom check failed (rc={rc2}): {(out2 + err2).strip()[:800]}")
     return errs
@@ -3307,6 +3448,7 @@ def _run_native_kernel_comparator_and_check(
                 if mod_name and mod_name not in targets:
                     targets.append(mod_name)
     uses_mathlib = config.use_mathlib or _workspace_declares_mathlib_transitively(project_dir)
+    lc_jobs: list[tuple[str, list[str]]] = []
     for mod in targets:
         # Use `--fresh` when `paranoid_kernels=True`, or when non-Mathlib external packages exist
         # without Mathlib (note: `--fresh` on `import Mathlib` replays all 9,000+ Mathlib modules
@@ -3331,20 +3473,22 @@ def _run_native_kernel_comparator_and_check(
             check_ok = False
             errors.append(str(exc))
             break
-        rc, out, err = _run_subprocess(lc_cmd, project_dir, timeout=300)
-        if rc != 0:
-            check_ok = False
-            errors.append(f"{checker_exe} failed on {mod} (rc={rc}): {(err or out).strip()[:800]}")
+        lc_jobs.append((mod, lc_cmd))
 
+    cmp_cmd: list[str] | None = None
     try:
-        script_path = _write_comparator_script(project_dir)
-        cmp_args = [
-            "env",
-            str(lean_path),
-            "--run",
-            str(script_path),
-            str(project_dir / "comparator.json"),
-        ]
+        cmp_bin = _get_or_build_comparator_binary(config, project_dir)
+        if cmp_bin is not None:
+            cmp_args = ["env", str(cmp_bin), str(project_dir / "comparator.json")]
+        else:
+            script_path = _write_comparator_script(project_dir)
+            cmp_args = [
+                "env",
+                str(lean_path),
+                "--run",
+                str(script_path),
+                str(project_dir / "comparator.json"),
+            ]
         if has_sanity:
             cmp_args.append("--check-sanity")
         cmp_cmd = _maybe_sandbox_cmd(
@@ -3356,8 +3500,21 @@ def _run_native_kernel_comparator_and_check(
     except (ValueError, FileNotFoundError) as exc:
         errors.append(str(exc))
         return False, check_ok, sorted(axioms_used), errors
+
     cmp_timeout = 420 if uses_mathlib else 180
-    rc, out, err = _run_subprocess(cmp_cmd, project_dir, timeout=cmp_timeout)
+    # Run all read-only `leanchecker` module checks AND the native kernel comparator concurrently!
+    total_jobs = len(lc_jobs) + 1
+    max_w = min(total_jobs, max(2, os.cpu_count() or 2), 4)
+    with ThreadPoolExecutor(max_workers=max_w) as pool:
+        lc_futs = [(mod, pool.submit(_run_subprocess, cmd, project_dir, 300)) for mod, cmd in lc_jobs]
+        cmp_fut = pool.submit(_run_subprocess, cmp_cmd, project_dir, cmp_timeout)
+        for mod, fut in lc_futs:
+            rc, out, err = fut.result()
+            if rc != 0:
+                check_ok = False
+                errors.append(f"{checker_exe} failed on {mod} (rc={rc}): {(err or out).strip()[:800]}")
+        rc, out, err = cmp_fut.result()
+
     comparator_ok = rc == 0 and "COMPARATOR_OK" in out
     if not comparator_ok:
         errors.append(f"Native kernel comparator rejected (rc={rc}): {(out + err).strip()[:900]}")

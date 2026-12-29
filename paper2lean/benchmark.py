@@ -10,8 +10,10 @@ Evaluates Stages 1-7 across curated or user-supplied LaTeX papers in either:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 import json
+import os
 from pathlib import Path
 import time
 
@@ -20,6 +22,7 @@ from .formalizer import FormalizerBackend, safe_write_text, unfreeze_specs
 from .models import NodeKind, NodeStatus, PipelineMode
 from .orchestrator import run_pipeline
 from .prover import ProverBackend
+from .verifier import _get_or_build_comparator_binary
 
 
 @dataclass
@@ -242,8 +245,13 @@ def run_benchmark_suite(
     formalizer_backend: FormalizerBackend | None = None,
     prover_backend: ProverBackend | None = None,
     extra_library_indices: dict[str, Path] | None = None,
+    workers: int = 0,
 ) -> BenchmarkSuiteReport:
-    """Execute a benchmark manifest end-to-end and write `benchmark_results.json` + `BENCHMARK_REPORT.md`."""
+    """Execute a benchmark manifest end-to-end and write `benchmark_results.json` + `BENCHMARK_REPORT.md`.
+
+    When `workers <= 0`, runs independent tasks concurrently with up to `min(len(tasks), max(1, cpu//2), 4)`
+    workers while preserving deterministic manifest order in the exported reports.
+    """
     if mode not in {"oracle", "auto"}:
         raise ValueError(f"Unsupported benchmark mode: {mode!r} (expected 'oracle' or 'auto').")
 
@@ -263,9 +271,12 @@ def run_benchmark_suite(
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     suite_t0 = time.monotonic()
-    results: list[BenchmarkTaskResult] = []
 
-    for task in tasks:
+    # Pre-warm the cached compiled native comparator once before parallel fan-out
+    if len(tasks) > 1:
+        _get_or_build_comparator_binary(config, out_dir)
+
+    def _run_one_task(task: BenchmarkTask) -> BenchmarkTaskResult:
         task_ws = out_dir / task.id
         if task_ws.exists():
             unfreeze_specs(task_ws)
@@ -346,54 +357,61 @@ def run_benchmark_suite(
                 status = "VERIFY_FAILED"
                 err_msg = "; ".join(ver.errors[:3])[:400] if ver else "Verification did not run."
 
-            results.append(
-                BenchmarkTaskResult(
-                    task_id=task.id,
-                    field=task.field,
-                    title=task.title,
-                    mode=mode,
-                    status=status,
-                    ingested_nodes=len(nodes),
-                    definitions=len(defs),
-                    theorems=len(thms),
-                    prerequisites_scheduled=len(prereqs),
-                    retrieval_hits=sum(len(n.library_hits) for n in nodes),
-                    grounded_defs=sum(1 for n in defs if n.concept_groundings),
-                    semantic_passed=run_res.semantic_passed,
-                    semantic_errors=sem_errs,
-                    semantic_warnings=sem_warns,
-                    proved_total=proved_tot,
-                    proved_tier0=proved_t0,
-                    proved_tier2=proved_t2,
-                    proved_provided=proved_prov,
-                    failed_nodes=failed_cnt,
-                    conjectures_skipped=conj_skip,
-                    proof_lines_before=loc_b,
-                    proof_lines_after=loc_a,
-                    compression_pct=comp_pct,
-                    avg_faithfulness=avg_faith,
-                    credit_rate=cred_rate,
-                    open_faults=open_faults,
-                    verified_accepted=accepted,
-                    sandboxed=bool(ver and ver.sandboxed),
-                    axioms_used=list(ver.axioms_used) if ver else [],
-                    wall_seconds=elapsed,
-                    error=err_msg,
-                )
+            return BenchmarkTaskResult(
+                task_id=task.id,
+                field=task.field,
+                title=task.title,
+                mode=mode,
+                status=status,
+                ingested_nodes=len(nodes),
+                definitions=len(defs),
+                theorems=len(thms),
+                prerequisites_scheduled=len(prereqs),
+                retrieval_hits=sum(len(n.library_hits) for n in nodes),
+                grounded_defs=sum(1 for n in defs if n.concept_groundings),
+                semantic_passed=run_res.semantic_passed,
+                semantic_errors=sem_errs,
+                semantic_warnings=sem_warns,
+                proved_total=proved_tot,
+                proved_tier0=proved_t0,
+                proved_tier2=proved_t2,
+                proved_provided=proved_prov,
+                failed_nodes=failed_cnt,
+                conjectures_skipped=conj_skip,
+                proof_lines_before=loc_b,
+                proof_lines_after=loc_a,
+                compression_pct=comp_pct,
+                avg_faithfulness=avg_faith,
+                credit_rate=cred_rate,
+                open_faults=open_faults,
+                verified_accepted=accepted,
+                sandboxed=bool(ver and ver.sandboxed),
+                axioms_used=list(ver.axioms_used) if ver else [],
+                wall_seconds=elapsed,
+                error=err_msg,
             )
         except Exception as exc:
             elapsed = round(time.monotonic() - t0, 2)
-            results.append(
-                BenchmarkTaskResult(
-                    task_id=task.id,
-                    field=task.field,
-                    title=task.title,
-                    mode=mode,
-                    status="ERROR",
-                    wall_seconds=elapsed,
-                    error=str(exc)[:400],
-                )
+            return BenchmarkTaskResult(
+                task_id=task.id,
+                field=task.field,
+                title=task.title,
+                mode=mode,
+                status="ERROR",
+                wall_seconds=elapsed,
+                error=str(exc)[:400],
             )
+
+    eff_workers = (
+        workers
+        if workers > 0
+        else min(len(tasks), max(1, (os.cpu_count() or 2) // 2), 4)
+    )
+    if eff_workers > 1 and len(tasks) > 1:
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            results = list(pool.map(_run_one_task, tasks))
+    else:
+        results = [_run_one_task(t) for t in tasks]
 
     total_wall = round(time.monotonic() - suite_t0, 2)
     json_path = out_dir / "benchmark_results.json"

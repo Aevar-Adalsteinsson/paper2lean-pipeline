@@ -10,6 +10,7 @@ Search order for any cited background theorem absent from Mathlib4:
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import gzip
 import json
@@ -290,22 +291,29 @@ def build_lean_library_index(
     if max_files is not None and max_files > 0:
         lean_files = lean_files[:max_files]
 
-    all_entries: list[dict] = []
-    for lean_file in lean_files:
+    def _index_one_file(lean_file: Path) -> list[dict]:
         mod_name = _infer_module_name(lean_file, scan_root, module_prefix=module_prefix)
         try:
             raw = lean_file.read_text(encoding="utf-8", errors="ignore")
         except OSError:
-            continue
+            return []
         cleaned = _fast_strip_comments_for_index(raw)
-        all_entries.extend(
-            _extract_declarations_with_namespaces(
-                cleaned,
-                lean_file=lean_file,
-                library_root=resolved_root_str,
-                module_name=mod_name,
-            )
+        return _extract_declarations_with_namespaces(
+            cleaned,
+            lean_file=lean_file,
+            library_root=resolved_root_str,
+            module_name=mod_name,
         )
+
+    all_entries: list[dict] = []
+    if len(lean_files) >= 32:
+        max_w = min(len(lean_files), max(2, os.cpu_count() or 2), 8)
+        with ThreadPoolExecutor(max_workers=max_w) as pool:
+            for file_entries in pool.map(_index_one_file, lean_files):
+                all_entries.extend(file_entries)
+    else:
+        for lean_file in lean_files:
+            all_entries.extend(_index_one_file(lean_file))
 
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)

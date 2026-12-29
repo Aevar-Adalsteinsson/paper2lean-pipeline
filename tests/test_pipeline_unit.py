@@ -5485,6 +5485,127 @@ class GoldenLibraryTests(unittest.TestCase):
                 )
             self.assertEqual(rc_b, 0)
 
+    def test_performance_optimizations_comparator_cache_parallel_benchmark_batch_prune_and_fast_scan(self) -> None:
+        from unittest import mock
+
+        from paper2lean import cli
+        from paper2lean.benchmark import run_benchmark_suite
+        from paper2lean.config import PipelineConfig
+        from paper2lean.models import NodeKind, NodeStatus, VerificationReport
+        from paper2lean.prover import minimize_lean_proof
+        from paper2lean.verifier import (
+            _fast_scan_pkg_lake_dir,
+            _get_or_build_comparator_binary,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+
+            # 1. `_get_or_build_comparator_binary` returns None cleanly under mocked subprocess.run
+            #    and refuses a cache directory located inside `forbidden_root`.
+            cfg = PipelineConfig(require_sandbox=False)
+            with mock.patch("paper2lean.verifier.subprocess.run") as m_run:
+                self.assertIsNone(_get_or_build_comparator_binary(cfg, t))
+                m_run.assert_not_called()
+            with mock.patch("pathlib.Path.home", return_value=t):
+                self.assertIsNone(_get_or_build_comparator_binary(cfg, t))
+
+            # 2. `_fast_scan_pkg_lake_dir` catches shadow Specs/Proofs, config/cache dirs, and .lean files
+            pkg_lake = t / "pkg_lake"
+            (pkg_lake / "build" / "lib" / "lean").mkdir(parents=True)
+            (pkg_lake / "build" / "lib" / "lean" / "Specs.olean").write_bytes(b"shadow")
+            (pkg_lake / "build" / "lib" / "lean" / "Proofs").mkdir()
+            (pkg_lake / "build" / "lib" / "lean" / "Mathlib.olean").write_bytes(b"ok")
+            (pkg_lake / "cache").mkdir()
+            (pkg_lake / "evil.lean").write_text("axiom bad : False\n", encoding="utf-8")
+            (pkg_lake / "lakefile.olean").write_bytes(b"bad")
+            scan_errs = _fast_scan_pkg_lake_dir(pkg_lake, ".lake/packages/demo/.lake")
+            self.assertTrue(any("UNEXPECTED_PACKAGE_SHADOW_ARTIFACT" in e and "Specs.olean" in e for e in scan_errs), scan_errs)
+            self.assertTrue(any("UNEXPECTED_PACKAGE_SHADOW_ARTIFACT" in e and "Proofs" in e for e in scan_errs), scan_errs)
+            self.assertTrue(any("UNEXPECTED_LAKE_PACKAGE_DIR" in e and "cache" in e for e in scan_errs), scan_errs)
+            self.assertTrue(any("UNEXPECTED_LAKE_LEAN_FILE" in e and "evil.lean" in e for e in scan_errs), scan_errs)
+            self.assertTrue(any("UNEXPECTED_LAKE_LEAN_FILE" in e and "lakefile.olean" in e for e in scan_errs), scan_errs)
+            self.assertFalse(any("Mathlib.olean" in e for e in scan_errs), scan_errs)
+
+            # 3. `minimize_lean_proof` batch-prunes multiple linter-flagged lines in a single probe
+            #    and skips `_probe_unused_tactic_lines` when proof body has < 2 lines.
+            ws = t / "min_ws"
+            ws.mkdir()
+            proof_multi = (
+                "theorem demo (n : Nat) : n = n := by\n"
+                "  have unused1 : Nat := 1\n"
+                "  have unused2 : Nat := 2\n"
+                "  rfl"
+            )
+            checked_decls: list[str] = []
+
+            def _fake_check(_proj, _cfg, _priors, cand, **_kw):
+                checked_decls.append(cand)
+                # Batch deletion removes both unused lines leaving only `rfl` -> passes
+                return ("unused1" not in cand and "unused2" not in cand and "rfl" in cand), "ok"
+
+            with (
+                mock.patch("paper2lean.prover._batch_screen_tier0", return_value=([], "")),
+                mock.patch("paper2lean.prover._probe_unused_tactic_lines", return_value=({1, 2}, "unused")),
+                mock.patch("paper2lean.prover._check_lean_snippet", side_effect=_fake_check),
+            ):
+                best_p, lb, la, note = minimize_lean_proof(
+                    ws,
+                    PipelineConfig(enable_proof_minimization=True, enable_llm_proof_golf=False),
+                    [],
+                    proof_multi,
+                    expected_name="demo",
+                    expected_head="theorem demo (n : Nat) : n = n",
+                    node_defs=[],
+                )
+            self.assertEqual(lb, 3)
+            self.assertEqual(la, 1)
+            self.assertIn("pruned 2 redundant line(s)", note)
+            self.assertEqual(len(checked_decls), 1)  # Single batch probe deleted both flagged lines!
+            self.assertNotIn("unused1", best_p)
+            self.assertNotIn("unused2", best_p)
+
+            # 4. Parallel `run_benchmark_suite(..., workers=2)` preserves deterministic manifest order
+            repo_manifest = Path(__file__).resolve().parent.parent / "benchmarks" / "manifest.json"
+            fake_ver = VerificationReport(
+                accepted=True,
+                sandboxed=False,
+                build_ok=True,
+                comparator_ok=True,
+                check_ok=True,
+                static_audit_ok=True,
+                axioms_used=["propext"],
+            )
+
+            def _fake_prove_dag(dag, *args, **kwargs):
+                outcomes = {}
+                for nid in dag.topological_order:
+                    nd = dag.nodes[nid]
+                    if nd.kind not in {NodeKind.DEFINITION, NodeKind.ASSUMPTION}:
+                        nd.lean_proof = nd.lean_spec.replace(":= by sorry", ":= by omega")
+                        nd.status = NodeStatus.PROVED
+                        nd.proved_by_tier = "Tier0:omega"
+                        outcomes[nid] = "PROVED (Tier0:omega)"
+                return outcomes
+
+            with (
+                mock.patch("paper2lean.orchestrator.prove_dag", side_effect=_fake_prove_dag),
+                mock.patch("paper2lean.orchestrator.verify_lean_project", return_value=fake_ver),
+                mock.patch("paper2lean.benchmark._get_or_build_comparator_binary", return_value=None),
+            ):
+                rep_par = run_benchmark_suite(
+                    repo_manifest,
+                    t / "bench_par",
+                    PipelineConfig(enable_lean_explore=False, enable_spec_refactor=False),
+                    mode="oracle",
+                    workers=2,
+                )
+            self.assertEqual(
+                [r.task_id for r in rep_par.tasks],
+                ["nt_divisibility", "co_pigeonhole_sum", "al_monoid_involution", "an_convex_averaging"],
+            )
+            self.assertEqual(rep_par.passed_count, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

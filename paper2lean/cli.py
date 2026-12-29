@@ -98,6 +98,12 @@ def main(argv: list[str] | None = None) -> int:
         dest="task_filter",
         help="Optional substring filter on task id, mathematical field, or tags",
     )
+    bench_p.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="Parallel benchmark workers (0 = auto, 1 = sequential)",
+    )
 
     args = parser.parse_args(argv)
     cfg_path = getattr(args, "config", None)
@@ -201,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:
                 cfg,
                 mode=args.mode,
                 task_filter=args.task_filter,
+                workers=args.workers,
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"Benchmark error: {exc}")
